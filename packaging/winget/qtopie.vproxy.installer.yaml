@@ -1,0 +1,19 @@
+PackageIdentifier: qtopie.vproxy
+PackageVersion: __VERSION__
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: vproxy.exe
+    PortableCommandAlias: vproxy
+UpgradeBehavior: install
+Commands:
+  - vproxy
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/qtopie/vproxy/releases/download/__TAG__/vproxy_windows_amd64.zip
+    InstallerSha256: __SHA256_AMD64__
+  - Architecture: arm64
+    InstallerUrl: https://github.com/qtopie/vproxy/releases/download/__TAG__/vproxy_windows_arm64.zip
+    InstallerSha256: __SHA256_ARM64__
+ManifestType: installer
+ManifestVersion: 1.6.0

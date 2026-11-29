@@ -64,11 +64,14 @@ jobs:
       - name: Run Tests
         run: go test -v ./...
 
+      - name: Run Packaging Tests
+        run: ./tests/packaging_test.sh
+
       - name: Build Check
         run: task default
 
-  release:
-    name: Build & Release Packages
+  release-cli:
+    name: Build CLI Release Binaries
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -109,10 +112,183 @@ jobs:
       - name: Build Release Binaries
         run: task release
 
-      - name: Create Release
+      - name: Upload CLI Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-dist
+          path: dist/*
+
+  release-gui:
+    name: Build Wails v3 GUI (${{ matrix.os_name }}/${{ matrix.goarch }})
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            os_name: linux
+            goarch: amd64
+            ext: ""
+          - os: macos-latest
+            os_name: darwin
+            goarch: arm64
+            ext: ""
+          - os: macos-latest
+            os_name: darwin
+            goarch: amd64
+            ext: ""
+          - os: windows-latest
+            os_name: windows
+            goarch: amd64
+            ext: ".exe"
+          - os: windows-latest
+            os_name: windows
+            goarch: arm64
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Install Linux WebKitGTK Dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev pkg-config
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build Frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Build vproxy-gui
+        working-directory: cmd/vproxy-gui
+        shell: bash
+        env:
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p ../../gui-dist
+          go build -trimpath -ldflags "-s -w" -o "../../gui-dist/vproxy-gui${{ matrix.ext }}" .
+          cd ../../gui-dist
+          if [ "${{ matrix.os_name }}" = "windows" ]; then
+            7z a "vproxy-gui_${{ matrix.os_name }}_${{ matrix.goarch }}.zip" "vproxy-gui${{ matrix.ext }}"
+            rm -f "vproxy-gui${{ matrix.ext }}"
+          else
+            tar -czf "vproxy-gui_${{ matrix.os_name }}_${{ matrix.goarch }}.tar.gz" "vproxy-gui${{ matrix.ext }}"
+            rm -f "vproxy-gui${{ matrix.ext }}"
+          fi
+
+      - name: Upload GUI Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gui-${{ matrix.os_name }}-${{ matrix.goarch }}
+          path: gui-dist/*
+
+  build-snap:
+    name: Build Ubuntu Snap Package
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build Snap
+        id: snap
+        uses: snapcore/action-build@v1
+
+      - name: Upload Snap Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: snap-dist
+          path: ${{ steps.snap.outputs.snap }}
+
+  publish-release:
+    name: Publish GitHub Release & Package Manifests
+    needs: [release-cli, release-gui, build-snap]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-dist
+          merge-multiple: true
+
+      - name: Generate Checksums & Package Manager Manifests
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          cd all-dist
+          rm -f checksums.txt
+          sha256sum * > checksums.txt
+          cd ..
+          ./scripts/gen-winget.sh "$TAG" all-dist/checksums.txt winget-out
+          tar -czf "all-dist/winget-manifests-${TAG}.tar.gz" -C winget-out .
+          ./scripts/gen-homebrew.sh "$TAG" all-dist/checksums.txt homebrew-out
+          tar -czf "all-dist/homebrew-tap-${TAG}.tar.gz" -C homebrew-out .
+          cd all-dist && sha256sum * > checksums.txt
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/*
+            all-dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.CI_TOKEN }}
+
+      - name: Publish to Homebrew Tap
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/qtopie/homebrew-tap.git" tap-repo
+          mkdir -p tap-repo/Formula tap-repo/Casks
+          cp homebrew-out/Formula/vproxy.rb tap-repo/Formula/vproxy.rb
+          cp homebrew-out/Casks/vproxy-gui.rb tap-repo/Casks/vproxy-gui.rb
+          cd tap-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/vproxy.rb Casks/vproxy-gui.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "vproxy ${GITHUB_REF_NAME}"
+            git push
+          fi
+
+      - name: Publish to Snap Store
+        if: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS != '' }}
+        uses: snapcore/action-publish@v1
+        with:
+          store_login: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+          snap: all-dist/*.snap
+          release: stable
+
+      - name: Submit Winget Manifests
+        if: ${{ secrets.WINGET_GITHUB_TOKEN != '' }}
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: qtopie.vproxy
+          version: ${{ github.ref_name }}
+          installers-regex: 'vproxy_windows_.*\.zip$'
+          token: ${{ secrets.WINGET_GITHUB_TOKEN }}

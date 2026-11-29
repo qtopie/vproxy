@@ -212,5 +212,55 @@ sudo vproxy clean
 
 ---
 
+## 📦 Installation
+
+### 1. Direct Download & One-Line Install
+Download prebuilt CLI (`vproxy`) and Wails v3 desktop GUI (`vproxy-gui`) binaries directly from [GitHub Releases](https://github.com/qtopie/vproxy/releases), or use the one-line installers with automatic SHA256 verification:
+
+**Linux / macOS:**
+```bash
+# CLI only
+curl -fsSL https://raw.githubusercontent.com/qtopie/vproxy/main/scripts/install.sh | bash
+
+# CLI + Desktop GUI (vproxy-gui)
+curl -fsSL https://raw.githubusercontent.com/qtopie/vproxy/main/scripts/install.sh | bash -s -- --with-gui
+```
+
+**Windows (PowerShell):**
+```powershell
+# CLI only
+irm https://raw.githubusercontent.com/qtopie/vproxy/main/scripts/install.ps1 | iex
+
+# CLI + Desktop GUI (vproxy-gui)
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/qtopie/vproxy/main/scripts/install.ps1))) -WithGui
+```
+
+### 2. Windows (Winget)
+```powershell
+winget install qtopie.vproxy
+```
+
+### 3. macOS (Homebrew)
+```bash
+# CLI
+brew install qtopie/tap/vproxy
+
+# Desktop GUI (vproxy-gui; --no-quarantine skips Gatekeeper prompt for unsigned builds)
+brew install --cask --no-quarantine qtopie/tap/vproxy-gui
+```
+> **Note for macOS:** `vproxy` and `vproxy-gui` are currently unsigned. If macOS Gatekeeper blocks execution, allow it in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /path/to/vproxy-gui`. Running `sudo vproxy init` also requires administrator privileges for `utun` and routing table setup.
+
+### 4. Ubuntu (Snap)
+```bash
+# Classic confinement is required for Cgroup/eBPF/iptables transparent proxying
+sudo snap install vproxy-gui --classic
+```
+Or install from a downloaded `.snap` release artifact:
+```bash
+sudo snap install --dangerous --classic vproxy-gui_*.snap
+```
+
+---
+
 ## 📄 License
 This project is licensed under the MIT License.

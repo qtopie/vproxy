@@ -39,10 +39,17 @@ tasks:
     cmds:
       - '{{if eq OS "windows"}}go build -trimpath -ldflags "{{.LDFLAGS}}" -o bin/vproxy.exe ./cmd/vproxy{{else}}GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "{{.LDFLAGS}}" -o bin/vproxy.exe ./cmd/vproxy{{end}}'
 
+  build-gui:
+    desc: Build the Wails v3 desktop GUI binary (bin/vproxy-gui)
+    deps: [build-frontend]
+    dir: cmd/vproxy-gui
+    cmds:
+      - go build -trimpath -ldflags "{{.LDFLAGS}}" -o ../../bin/vproxy-gui{{.EXE}} .
+
   clean:
     desc: Clean up build artifacts
     cmds:
-      - rm -rf bin/{{.BINARY_NAME}} bin/vproxy bin/vproxy.exe bin/test_*
+      - rm -rf bin/{{.BINARY_NAME}} bin/vproxy bin/vproxy.exe bin/vproxy-gui bin/vproxy-gui.exe bin/test_*
       - find frontend/dist -mindepth 1 ! -name .gitkeep -delete 2>/dev/null || true
 
   build-tests:

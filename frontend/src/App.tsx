@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   FluentProvider,
   webLightTheme,
@@ -8,6 +8,7 @@ import {
   Tab,
   Text,
   Badge,
+  Switch,
   Spinner,
   makeStyles,
   tokens,
@@ -20,6 +21,12 @@ import {
   Settings20Regular,
   Info20Regular,
 } from '@fluentui/react-icons';
+import {
+  DaemonStatus,
+  fetchGuiStatus,
+  startGuiDaemon,
+  stopGuiDaemon,
+} from './api';
 import { TracesView } from './components/TracesView';
 const ConfigView = lazy(() =>
   import('./components/ConfigView').then((m) => ({ default: m.ConfigView }))
@@ -85,6 +92,38 @@ export const App: React.FC = () => {
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
   });
   const [currentNav, setCurrentNav] = useState<string>('traces');
+  const [guiStatus, setGuiStatus] = useState<DaemonStatus | null>(null);
+  const [toggling, setToggling] = useState<boolean>(false);
+  const [toggleError, setToggleError] = useState<string>('');
+
+  useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      const st = await fetchGuiStatus();
+      if (active) {
+        setGuiStatus(st);
+      }
+    };
+    poll();
+    const timer = setInterval(poll, 3000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  const handleToggleProxy = async (_: unknown, data: { checked: boolean }) => {
+    setToggling(true);
+    setToggleError('');
+    try {
+      const next = data.checked ? await startGuiDaemon() : await stopGuiDaemon();
+      setGuiStatus(next);
+    } catch (err) {
+      setToggleError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setToggling(false);
+    }
+  };
 
   const theme = isDarkMode ? webDarkTheme : webLightTheme;
 
@@ -96,11 +135,34 @@ export const App: React.FC = () => {
             vproxy
           </Text>
           <Badge appearance="tint" color="brand">
-            v1.0.8
+            v1.2.0
           </Badge>
-          <Badge appearance="filled" color="success">
-            eBPF / TUN Active
-          </Badge>
+          {guiStatus === null ? (
+            <Badge appearance="filled" color="success">
+              eBPF / TUN Active
+            </Badge>
+          ) : (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Badge
+                appearance="filled"
+                color={guiStatus.connected ? 'success' : 'subtle'}
+              >
+                {guiStatus.connected ? 'Running' : 'Stopped'}
+              </Badge>
+              <Switch
+                checked={guiStatus.connected}
+                disabled={toggling}
+                onChange={handleToggleProxy}
+                label={toggling ? 'Applying...' : guiStatus.connected ? 'Proxy On' : 'Proxy Off'}
+              />
+              {toggling && <Spinner size="tiny" />}
+              {toggleError && (
+                <Text size={200} style={{ color: tokens.colorPaletteRedForeground1 }}>
+                  {toggleError}
+                </Text>
+              )}
+            </div>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>

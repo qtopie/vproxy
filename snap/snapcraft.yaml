@@ -1,0 +1,56 @@
+name: vproxy-gui
+base: core24
+version: 'git'
+summary: Lightweight transparent proxy server, CLI wrapper, and desktop console
+description: |
+  vproxy is a high-performance, lightweight, multi-platform transparent proxy
+  server and wrapper tool written in Go. It includes the CLI/daemon (`vproxy`)
+  with Cgroup/eBPF/iptables interception and the Wails v3 desktop console
+  (`vproxy-gui`).
+
+grade: stable
+confinement: classic
+
+architectures:
+  - build-on: amd64
+  - build-on: arm64
+
+apps:
+  vproxy:
+    command: bin/vproxy
+  vproxy-gui:
+    command: bin/vproxy-gui
+
+parts:
+  frontend:
+    plugin: nil
+    source: frontend
+    build-snaps:
+      - node/22/stable
+    override-build: |
+      npm ci --no-audit --no-fund
+      npm run build
+      mkdir -p "${CRAFT_PART_INSTALL}/frontend-dist"
+      cp -a dist/. "${CRAFT_PART_INSTALL}/frontend-dist/"
+
+  vproxy:
+    after: [frontend]
+    plugin: nil
+    source: .
+    build-snaps:
+      - go/1.26/stable
+    build-packages:
+      - clang
+      - llvm
+      - libbpf-dev
+      - gcc
+      - pkg-config
+      - libgtk-4-dev
+      - libwebkitgtk-6.0-dev
+    override-build: |
+      mkdir -p frontend/dist
+      cp -a "${CRAFT_STAGE}/frontend-dist/." frontend/dist/
+      go generate ./...
+      mkdir -p "${CRAFT_PART_INSTALL}/bin"
+      go build -trimpath -ldflags "-s -w" -o "${CRAFT_PART_INSTALL}/bin/vproxy" ./cmd/vproxy
+      (cd cmd/vproxy-gui && go build -trimpath -ldflags "-s -w" -o "${CRAFT_PART_INSTALL}/bin/vproxy-gui" .)
