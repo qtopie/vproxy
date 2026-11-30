@@ -182,6 +182,9 @@ jobs:
         env:
           GOARCH: ${{ matrix.goarch }}
         run: |
+          if [ "${{ matrix.os }}" = "macos-latest" ]; then
+            export CGO_ENABLED=1
+          fi
           mkdir -p ../../gui-dist
           go build -trimpath -ldflags "-s -w" -o "../../gui-dist/vproxy-gui${{ matrix.ext }}" .
           cd ../../gui-dist
