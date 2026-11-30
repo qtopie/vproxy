@@ -17,7 +17,7 @@ import (
 )
 
 // DefaultApiURL is the default vproxy daemon Web UI endpoint.
-const DefaultApiURL = "http://127.0.0.1:9090"
+const DefaultApiURL = "http://127.0.0.1:38899"
 
 // DaemonStatus represents the connectivity state between vproxy-gui and the vproxy daemon.
 type DaemonStatus struct {

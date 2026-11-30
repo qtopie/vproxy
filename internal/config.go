@@ -95,7 +95,7 @@ func LoadConfig(path string) (*Config, string, error) {
 		cfg.TestInterval = 30
 	}
 	if cfg.WebPort == 0 {
-		cfg.WebPort = 8899
+		cfg.WebPort = 38899
 	}
 	if cfg.DirectDNS == nil {
 		trueVal := true

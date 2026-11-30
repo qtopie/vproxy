@@ -46,6 +46,22 @@ tasks:
     cmds:
       - go build -trimpath -ldflags "{{.LDFLAGS}}" -o ../../bin/vproxy-gui{{.EXE}} .
 
+  run-gui:
+    desc: Run the Wails v3 desktop GUI locally (supports extra args after --, e.g. task run-gui -- --api http://127.0.0.1:38899)
+    deps: [build-frontend]
+    dir: cmd/vproxy-gui
+    cmds:
+      - go run . {{.CLI_ARGS}}
+
+  dev-gui:
+    desc: Run Wails v3 GUI in hot-reload dev mode with in-app MCP enabled (WAILS_MCP=1, port 38199)
+    dir: cmd/vproxy-gui
+    env:
+      WAILS_MCP: "1"
+      WAILS_MCP_PORT: '{{.WAILS_MCP_PORT | default "38199"}}'
+    cmds:
+      - wails3 dev -config ./build/config.yml {{.CLI_ARGS}}
+
   clean:
     desc: Clean up build artifacts
     cmds:

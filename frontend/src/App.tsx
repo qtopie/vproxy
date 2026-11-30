@@ -8,7 +8,6 @@ import {
   Tab,
   Text,
   Badge,
-  Switch,
   Spinner,
   makeStyles,
   tokens,
@@ -20,6 +19,8 @@ import {
   Pulse20Regular,
   Settings20Regular,
   Info20Regular,
+  Play20Regular,
+  Stop20Regular,
 } from '@fluentui/react-icons';
 import {
   DaemonStatus,
@@ -84,6 +85,22 @@ const useStyles = makeStyles({
     maxWidth: '600px',
     lineHeight: '1.6',
   },
+  proxyStartBtn: {
+    backgroundColor: tokens.colorPaletteGreenBackground3,
+    color: tokens.colorNeutralForegroundOnBrand,
+    ':hover': {
+      backgroundColor: tokens.colorPaletteGreenForeground1,
+      color: tokens.colorNeutralForegroundOnBrand,
+    },
+  },
+  proxyStopBtn: {
+    backgroundColor: tokens.colorPaletteRedBackground3,
+    color: tokens.colorNeutralForegroundOnBrand,
+    ':hover': {
+      backgroundColor: tokens.colorPaletteRedForeground1,
+      color: tokens.colorNeutralForegroundOnBrand,
+    },
+  },
 });
 
 export const App: React.FC = () => {
@@ -112,11 +129,12 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const handleToggleProxy = async (_: unknown, data: { checked: boolean }) => {
+  const handleToggleProxy = async () => {
+    if (!guiStatus) return;
     setToggling(true);
     setToggleError('');
     try {
-      const next = data.checked ? await startGuiDaemon() : await stopGuiDaemon();
+      const next = guiStatus.connected ? await stopGuiDaemon() : await startGuiDaemon();
       setGuiStatus(next);
     } catch (err) {
       setToggleError(err instanceof Error ? err.message : String(err));
@@ -143,19 +161,29 @@ export const App: React.FC = () => {
             </Badge>
           ) : (
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Badge
-                appearance="filled"
-                color={guiStatus.connected ? 'success' : 'subtle'}
-              >
-                {guiStatus.connected ? 'Running' : 'Stopped'}
-              </Badge>
-              <Switch
-                checked={guiStatus.connected}
+              <Button
+                size="small"
+                className={guiStatus.connected ? styles.proxyStopBtn : styles.proxyStartBtn}
                 disabled={toggling}
-                onChange={handleToggleProxy}
-                label={toggling ? 'Applying...' : guiStatus.connected ? 'Proxy On' : 'Proxy Off'}
-              />
-              {toggling && <Spinner size="tiny" />}
+                icon={
+                  toggling ? (
+                    <Spinner size="tiny" />
+                  ) : guiStatus.connected ? (
+                    <Stop20Regular />
+                  ) : (
+                    <Play20Regular />
+                  )
+                }
+                onClick={handleToggleProxy}
+              >
+                {toggling
+                  ? guiStatus.connected
+                    ? 'Stopping...'
+                    : 'Starting...'
+                  : guiStatus.connected
+                    ? 'Stop Proxy'
+                    : 'Start Proxy'}
+              </Button>
               {toggleError && (
                 <Text size={200} style={{ color: tokens.colorPaletteRedForeground1 }}>
                   {toggleError}

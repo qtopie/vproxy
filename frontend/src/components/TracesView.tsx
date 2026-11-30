@@ -15,6 +15,7 @@ import {
   Text,
   Spinner,
   makeStyles,
+  mergeClasses,
   tokens,
   shorthands,
 } from '@fluentui/react-components';
@@ -49,16 +50,61 @@ const useStyles = makeStyles({
   },
   tableContainer: {
     flexGrow: 1,
+    minHeight: 0,
+    overflowX: 'auto',
     overflowY: 'auto',
     backgroundColor: tokens.colorNeutralBackground1,
     ...shorthands.borderRadius(tokens.borderRadiusMedium),
     ...shorthands.border('1px', 'solid', tokens.colorNeutralStroke2),
+  },
+  table: {
+    width: '100%',
+    tableLayout: 'fixed',
+    borderCollapse: 'collapse',
+  },
+  tableHeader: {
+    position: 'sticky',
+    top: 0,
+    zIndex: 1,
+    backgroundColor: tokens.colorNeutralBackground1,
   },
   tableRow: {
     cursor: 'pointer',
     '&:hover': {
       backgroundColor: tokens.colorNeutralBackground1Hover,
     },
+  },
+  methodCol: {
+    width: '84px',
+  },
+  hostCol: {
+    width: '26%',
+    '@media (max-width: 860px)': {
+      width: '34%',
+    },
+  },
+  pathCol: {
+    width: 'auto',
+  },
+  statusCol: {
+    width: '84px',
+  },
+  latencyCol: {
+    width: '90px',
+    '@media (max-width: 680px)': {
+      display: 'none',
+    },
+  },
+  timeCol: {
+    width: '104px',
+    '@media (max-width: 860px)': {
+      display: 'none',
+    },
+  },
+  truncateCell: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   methodBadge: {
     fontFamily: 'monospace',
@@ -230,15 +276,15 @@ export const TracesView: React.FC = () => {
         </div>
       ) : (
         <div className={styles.tableContainer}>
-          <Table aria-label="HTTP Traces Table" noNativeElements={false}>
-            <TableHeader>
+          <Table aria-label="HTTP Traces Table" noNativeElements={false} className={styles.table}>
+            <TableHeader className={styles.tableHeader}>
               <TableRow>
-                <TableHeaderCell style={{ width: '80px' }}>Method</TableHeaderCell>
-                <TableHeaderCell style={{ width: '180px' }}>Host</TableHeaderCell>
-                <TableHeaderCell style={{ flex: 1 }}>Path</TableHeaderCell>
-                <TableHeaderCell style={{ width: '90px' }}>Status</TableHeaderCell>
-                <TableHeaderCell style={{ width: '100px' }}>Latency</TableHeaderCell>
-                <TableHeaderCell style={{ width: '120px' }}>Time</TableHeaderCell>
+                <TableHeaderCell className={styles.methodCol}>Method</TableHeaderCell>
+                <TableHeaderCell className={styles.hostCol}>Host</TableHeaderCell>
+                <TableHeaderCell className={styles.pathCol}>Path</TableHeaderCell>
+                <TableHeaderCell className={styles.statusCol}>Status</TableHeaderCell>
+                <TableHeaderCell className={styles.latencyCol}>Latency</TableHeaderCell>
+                <TableHeaderCell className={styles.timeCol}>Time</TableHeaderCell>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -257,7 +303,7 @@ export const TracesView: React.FC = () => {
                     className={styles.tableRow}
                     onClick={() => handleRowClick(t)}
                   >
-                    <TableCell>
+                    <TableCell className={styles.methodCol}>
                       <Badge
                         appearance="filled"
                         color={getMethodColor(t.method)}
@@ -266,11 +312,19 @@ export const TracesView: React.FC = () => {
                         {t.method}
                       </Badge>
                     </TableCell>
-                    <TableCell className={styles.codeCell}>{t.host}</TableCell>
-                    <TableCell className={styles.codeCell}>
+                    <TableCell
+                      className={mergeClasses(styles.hostCol, styles.codeCell, styles.truncateCell)}
+                      title={t.host}
+                    >
+                      {t.host}
+                    </TableCell>
+                    <TableCell
+                      className={mergeClasses(styles.pathCol, styles.codeCell)}
+                      title={t.path}
+                    >
                       <TableCellLayout truncate>{t.path}</TableCellLayout>
                     </TableCell>
-                    <TableCell>
+                    <TableCell className={styles.statusCol}>
                       <Badge
                         appearance="tint"
                         color={getStatusColor(t.status_code)}
@@ -279,10 +333,13 @@ export const TracesView: React.FC = () => {
                         {t.status_code}
                       </Badge>
                     </TableCell>
-                    <TableCell className={styles.codeCell}>
+                    <TableCell className={mergeClasses(styles.latencyCol, styles.codeCell, styles.truncateCell)}>
                       {t.latency_ms.toFixed(1)}ms
                     </TableCell>
-                    <TableCell style={{ fontSize: '12px', color: tokens.colorNeutralForeground3 }}>
+                    <TableCell
+                      className={mergeClasses(styles.timeCol, styles.truncateCell)}
+                      style={{ fontSize: '12px', color: tokens.colorNeutralForeground3 }}
+                    >
                       {new Date(t.timestamp).toLocaleTimeString()}
                     </TableCell>
                   </TableRow>

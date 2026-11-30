@@ -1,0 +1,39 @@
+# Wails v3 configuration for vproxy-gui local development (`wails3 dev`)
+version: '3'
+
+info:
+  companyName: "qtopie"
+  productName: "vproxy"
+  productIdentifier: "com.qtopie.vproxy"
+  description: "vproxy Desktop Console"
+  version: "0.1.0"
+
+dev_mode:
+  root_path: .
+  log_level: warn
+  debounce: 1000
+  ignore:
+    dir:
+      - .git
+      - node_modules
+      - build
+    file:
+      - .DS_Store
+      - .gitignore
+      - .gitkeep
+      - "*_test.go"
+    watched_extension:
+      - "*.go"
+    git_ignore: true
+  executes:
+    - cmd: npm --prefix ../../frontend run dev -- --port 3000 --strictPort
+      type: background
+      readiness:
+        http: "http://127.0.0.1:3000/"
+        timeout: "60s"
+        interval: "200ms"
+    - cmd: sh -c 'go build ${EXTRA_TAGS:+-tags "$EXTRA_TAGS"} -o ../../bin/vproxy-gui .'
+      type: blocking
+    - cmd: env FRONTEND_DEVSERVER_URL=http://127.0.0.1:3000 ../../bin/vproxy-gui
+      type: primary
+      exit_policy: shutdown

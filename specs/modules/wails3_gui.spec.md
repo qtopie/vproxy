@@ -9,7 +9,7 @@
    - `vproxy-gui` 位于独立的 Go 子模块 `cmd/vproxy-gui/`（通过 `replace github.com/qtopie/vproxy => ../..` 复用 `frontend.DistFS`）。
 2. **控制面与数据面分离（非特权 GUI + 特权 Daemon）**：
    - `vproxy-gui` 以普通桌面用户权限运行，不直接接管 TUN/eBPF/Wintun。
-   - 通过 HTTP API（默认 `http://127.0.0.1:9090`，支持自定义地址）与后台运行的 `vproxy` 守护进程通信，读取抓包 Traces 与读写配置。
+   - 通过 HTTP API（默认 `http://127.0.0.1:38899`，支持自定义地址）与后台运行的 `vproxy` 守护进程通信，读取抓包 Traces 与读写配置。
 3. **100% 复用现有 Fluent UI 前端**：
    - 直接嵌入并加载已有的 `frontend/dist`（React 18 + Fluent UI v9 + Monaco Editor）。
    - Wails WebView 内置 HTTP AssetHandler 中间件将 `/api/*` 请求透明转发至目标 `vproxy` Daemon Web API，使现有前端代码无需大幅改造即可在桌面端无缝运行。
@@ -63,9 +63,9 @@ func (s *VProxyService) StopDaemon() (DaemonStatus, error)
 - **Then** 根目录 `go.mod` 不包含 Wails/WebKit 依赖，`cmd/vproxy` 所有原有命令与测试 100% 通过。
 
 #### Scenario 2: [SPEC-GUI-002] 复用前端资源与 `/api/*` 代理转发
-- **Given** `vproxy` Daemon 在 `http://127.0.0.1:9090` 运行并开启 Web UI
+- **Given** `vproxy` Daemon 在 `http://127.0.0.1:38899` 运行并开启 Web UI
 - **When** `vproxy-gui` 启动并收到 WebView 对 `/api/traces` 或 `/api/config` 的请求
-- **Then** 请求被正确转发至 `http://127.0.0.1:9090/api/...` 并原样返回响应头与 Body；静态页面从 `frontend.DistFS` 加载。
+- **Then** 请求被正确转发至 `http://127.0.0.1:38899/api/...` 并原样返回响应头与 Body；静态页面从 `frontend.DistFS` 加载。
 
 #### Scenario 3: [SPEC-GUI-003] Daemon 不可达时的容错降级
 - **Given** `vproxy` Daemon 未启动或 `ApiURL` 端口不可达
