@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/cilium/ebpf v0.20.0
-	github.com/qtopie/cosmos-plugin-sdk v0.0.0-00010101000000-000000000000
+	github.com/qtopie/cosmos-plugin-sdk v0.1.0
 	github.com/vishvananda/netlink v1.3.1
 	golang.org/x/net v0.58.0
 	golang.org/x/sys v0.47.0
@@ -54,5 +54,3 @@ require (
 replace gvisor.dev/gvisor => github.com/google/gvisor v0.0.0-20260519190036-266ba6c868f3
 
 replace golang.zx2c4.com/wintun => ./third_party/wintun
-
-replace github.com/qtopie/cosmos-plugin-sdk => ../cosmos-plugin-sdk
