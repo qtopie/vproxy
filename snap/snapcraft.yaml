@@ -49,6 +49,7 @@ parts:
     override-build: |
       mkdir -p frontend/dist
       cp -a "${CRAFT_STAGE}/frontend-dist/." frontend/dist/
+      export CPATH="/usr/include/$(uname -m)-linux-gnu${CPATH:+:$CPATH}"
       go generate ./...
       mkdir -p "${CRAFT_PART_INSTALL}/bin"
       go build -trimpath -ldflags "-s -w" -o "${CRAFT_PART_INSTALL}/bin/vproxy" ./cmd/vproxy
