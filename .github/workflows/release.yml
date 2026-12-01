@@ -283,12 +283,20 @@ jobs:
             git push
           fi
 
-      - name: Publish to Snap Store
+      - name: Resolve Snap Package Path
+        id: find_snap
         if: env.SNAPCRAFT_STORE_CREDENTIALS != ''
+        shell: bash
+        run: |
+          SNAP_FILE="$(ls all-dist/*.snap | head -n 1)"
+          echo "path=${SNAP_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to Snap Store
+        if: env.SNAPCRAFT_STORE_CREDENTIALS != '' && steps.find_snap.outputs.path != ''
         uses: snapcore/action-publish@v1
         with:
           store_login: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
-          snap: all-dist/*.snap
+          snap: ${{ steps.find_snap.outputs.path }}
           release: stable
 
       - name: Submit Winget Manifests
