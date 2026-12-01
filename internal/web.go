@@ -69,6 +69,7 @@ func StartWebServer(app *App, mtf *MemoryTraceFormatter) {
 
 	http.HandleFunc("/api/traces", handleTraces)
 	http.HandleFunc("/api/config", handleConfig)
+	http.HandleFunc("/api/status", handleStatus)
 	http.HandleFunc("/", handleIndex)
 
 	Infof("Web UI started on http://127.0.0.1:%d", app.Config.WebPort)
@@ -77,6 +78,15 @@ func StartWebServer(app *App, mtf *MemoryTraceFormatter) {
 			Errorf("Web UI server failed: %v", err)
 		}
 	}()
+}
+
+func handleStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if webApp == nil {
+		_ = json.NewEncoder(w).Encode(AppStatus{})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(webApp.GetStatusSnapshot())
 }
 
 func handleTraces(w http.ResponseWriter, r *http.Request) {

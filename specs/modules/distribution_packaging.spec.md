@@ -74,3 +74,8 @@ vproxy/
 - **Given** 推送 `v*` 标签触发 `.github/workflows/release.yml`
 - **When** CI 流水线执行完成
 - **Then** 在原有的 Linux/macOS/Windows CLI 产物之外，分别在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上原生构建 `vproxy-gui` 产物、生成 Winget/Homebrew 清单包并统一上传至 GitHub Release；若配置了对应密钥则自动发布至 Snap Store / Homebrew Tap。
+
+#### Scenario 7: [SPEC-DIST-007] Debian/Ubuntu `.deb` 打包与 GitHub Pages APT 源发布
+- **Given** 已编译的 Linux `vproxy` 与 `vproxy-gui` 二进制及版本号（如 `v1.2.0`）
+- **When** 运行 `scripts/build-deb.sh` 与 `scripts/gen-apt-repo.sh`
+- **Then** 生成包含 `/usr/bin/vproxy`、`/usr/bin/vproxy-gui`、`.desktop` 桌面快捷方式与图标的 `.deb` 包，并生成包含 `dists/stable/Release`、`Packages.gz` 及安装指引 `index.html` 的标准 APT 仓库目录，由 CI 推送至 `gh-pages` 分支。

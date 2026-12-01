@@ -242,6 +242,16 @@ jobs:
           path: all-dist
           merge-multiple: true
 
+      - name: Build Debian/Ubuntu Package (.deb)
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TMP_DEB="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DEB"' EXIT
+          tar -xzf "all-dist/vproxy_linux_amd64.tar.gz" -C "$TMP_DEB"
+          tar -xzf "all-dist/vproxy-gui_linux_amd64.tar.gz" -C "$TMP_DEB"
+          ./scripts/build-deb.sh "$TAG" "amd64" "${TMP_DEB}/vproxy" "${TMP_DEB}/vproxy-gui" all-dist
+
       - name: Generate Checksums & Package Manager Manifests
         shell: bash
         run: |
@@ -263,6 +273,24 @@ jobs:
             all-dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.CI_TOKEN }}
+
+      - name: Generate APT Repository
+        shell: bash
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils
+          ./scripts/gen-apt-repo.sh all-dist apt-site
+
+      - name: Publish APT Repository to gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.CI_TOKEN }}
+          publish_dir: ./apt-site
+          publish_branch: gh-pages
+          user_name: github-actions[bot]
+          user_email: github-actions[bot]@users.noreply.github.com
 
       - name: Publish to Homebrew Tap
         if: env.HOMEBREW_TAP_TOKEN != ''

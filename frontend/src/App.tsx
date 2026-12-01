@@ -23,7 +23,9 @@ import {
   Stop20Regular,
 } from '@fluentui/react-icons';
 import {
+  AppStatus,
   DaemonStatus,
+  fetchAppStatus,
   fetchGuiStatus,
   startGuiDaemon,
   stopGuiDaemon,
@@ -110,15 +112,17 @@ export const App: React.FC = () => {
   });
   const [currentNav, setCurrentNav] = useState<string>('traces');
   const [guiStatus, setGuiStatus] = useState<DaemonStatus | null>(null);
+  const [appStatus, setAppStatus] = useState<AppStatus | null>(null);
   const [toggling, setToggling] = useState<boolean>(false);
   const [toggleError, setToggleError] = useState<string>('');
 
   useEffect(() => {
     let active = true;
     const poll = async () => {
-      const st = await fetchGuiStatus();
+      const [guiSt, appSt] = await Promise.all([fetchGuiStatus(), fetchAppStatus()]);
       if (active) {
-        setGuiStatus(st);
+        setGuiStatus(guiSt);
+        setAppStatus(appSt);
       }
     };
     poll();
@@ -156,11 +160,19 @@ export const App: React.FC = () => {
             v1.2.0
           </Badge>
           {guiStatus === null ? (
-            <Badge appearance="filled" color="success">
-              eBPF / TUN Active
+            <Badge
+              appearance="filled"
+              color={appStatus?.degraded ? 'warning' : 'success'}
+            >
+              {appStatus?.degraded ? 'Degraded (No Upstream)' : 'eBPF / TUN Active'}
             </Badge>
           ) : (
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              {appStatus?.degraded && (
+                <Badge appearance="filled" color="warning">
+                  Degraded (No Upstream)
+                </Badge>
+              )}
               <Button
                 size="small"
                 className={guiStatus.connected ? styles.proxyStopBtn : styles.proxyStartBtn}

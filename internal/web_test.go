@@ -129,3 +129,25 @@ func TestWebServerEmbeddedDist(t *testing.T) {
 		t.Fatalf("expected built-in fallback HTML, got %q", rr.Body.String())
 	}
 }
+
+func TestWebStatus_ReportsDegradedState(t *testing.T) {
+	origApp := webApp
+	defer func() { webApp = origApp }()
+
+	webApp = &App{
+		Config:            &Config{Upstreams: []string{"socks5://127.0.0.1:59999"}},
+		degraded:          true,
+		transparentActive: false,
+	}
+
+	rr := httptest.NewRecorder()
+	handleStatus(rr, httptest.NewRequest("GET", "/api/status", nil))
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", rr.Code)
+	}
+	body := rr.Body.String()
+	if !strings.Contains(body, `"degraded":true`) || !strings.Contains(body, `"transparent_active":false`) {
+		t.Fatalf("unexpected /api/status body: %s", body)
+	}
+}

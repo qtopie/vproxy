@@ -63,6 +63,24 @@ export async function fetchGuiStatus(): Promise<DaemonStatus | null> {
   }
 }
 
+export interface AppStatus {
+  degraded: boolean;
+  transparent_active: boolean;
+  active_upstream: string;
+}
+
+export async function fetchAppStatus(): Promise<AppStatus | null> {
+  try {
+    const res = await fetch('/api/status');
+    if (!res.ok) {
+      return null;
+    }
+    return res.json();
+  } catch {
+    return null;
+  }
+}
+
 export async function startGuiDaemon(): Promise<DaemonStatus> {
   const res = await fetch('/_gui/start', { method: 'POST' });
   const data = await res.json();

@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,6 +33,44 @@ type App struct {
 	ebpfResult *ebpf.LoadResult // Strong reference to prevent GC of eBPF FDs
 	ipcServer  *ipc.Server
 	ph         *ProxyHandler
+
+	stateMu           sync.RWMutex
+	degraded          bool
+	transparentActive bool
+}
+
+// AppStatus represents the runtime proxy and degraded state exposed via /api/status.
+type AppStatus struct {
+	Degraded          bool   `json:"degraded"`
+	TransparentActive bool   `json:"transparent_active"`
+	ActiveUpstream    string `json:"active_upstream"`
+}
+
+// IsDegraded reports whether vproxy is running in degraded mode (all upstreams unreachable at startup).
+func (a *App) IsDegraded() bool {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.degraded
+}
+
+// IsTransparentActive reports whether the transparent proxy data plane is currently active.
+func (a *App) IsTransparentActive() bool {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.transparentActive
+}
+
+// GetStatusSnapshot returns the current runtime status snapshot.
+func (a *App) GetStatusSnapshot() AppStatus {
+	a.stateMu.RLock()
+	degraded := a.degraded
+	transparentActive := a.transparentActive
+	a.stateMu.RUnlock()
+	return AppStatus{
+		Degraded:          degraded,
+		TransparentActive: transparentActive,
+		ActiveUpstream:    a.getBestUpstream(),
+	}
 }
 
 func (a *App) getProxyHandler() *ProxyHandler {
@@ -175,19 +214,12 @@ func (a *App) RunServer() {
 		}
 	}
 
-	if !isUpstreamTProxyAlive {
-		if err := ph.StartTransparent(); err != nil {
-			msg := fmt.Sprintf("Failed to start transparent proxy: %v", err)
-			Fatal(msg)
-		}
-	} else {
-		Debugf("Upstream provides tproxy directly and is ALIVE: %s, not starting local transparent proxy in server mode", best)
-	}
+	sm.SetOnActive(func(_ string) {
+		a.recoverTransparent(sm, ph, ph.StartTransparent, a.SelfHeal)
+	})
 
-	// On Linux, if transparent proxy is enabled, we need to setup the global redirection rules
-	if err := a.SelfHeal(); err != nil {
-		Fatalf("Initialization failed: %v. Please run 'sudo vproxy init' to set up capabilities.", err)
-	}
+	a.initTransparentOrDegrade(sm, ph, ph.StartTransparent, a.SelfHeal)
+
 	if runtime.GOOS == "windows" {
 		if readyFile := os.Getenv("VP_READY_FILE"); readyFile != "" {
 			if err := os.WriteFile(readyFile, []byte("ready\n"), 0600); err != nil {
@@ -767,6 +799,74 @@ func (a *App) watchConfig(path string, ph *ProxyHandler) {
 	}
 }
 
+func (a *App) initTransparentOrDegrade(sm *ServerManager, ph *ProxyHandler, startTransparent func() error, selfHeal func() error) {
+	hasUpstreams := a.Config != nil && len(a.Config.Upstreams) > 0
+	best := ""
+	if sm != nil {
+		best = sm.GetBestServer()
+	}
+	if hasUpstreams && best == "" {
+		a.stateMu.Lock()
+		a.degraded = true
+		a.transparentActive = false
+		a.stateMu.Unlock()
+		Warnf("All configured upstreams are unreachable; starting in DEGRADED mode (Web UI active, transparent proxy deferred until an upstream recovers)")
+		return
+	}
+
+	if err := a.activateTransparent(best, startTransparent, selfHeal); err != nil {
+		Fatal(err.Error())
+	}
+}
+
+func (a *App) recoverTransparent(sm *ServerManager, _ *ProxyHandler, startTransparent func() error, selfHeal func() error) {
+	if !a.IsDegraded() || a.IsTransparentActive() {
+		return
+	}
+	best := ""
+	if sm != nil {
+		best = sm.GetBestServer()
+	}
+	if best == "" {
+		return
+	}
+	Infof("Upstream %s recovered; activating transparent proxy from degraded mode...", best)
+	if err := a.activateTransparent(best, startTransparent, selfHeal); err != nil {
+		Errorf("Failed to recover transparent proxy: %v", err)
+	}
+}
+
+func (a *App) activateTransparent(best string, startTransparent func() error, selfHeal func() error) error {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	if a.transparentActive {
+		return nil
+	}
+
+	isUpstreamTProxyAlive := false
+	if best != "" {
+		if bestURL, err := url.Parse(best); err == nil && bestURL != nil && bestURL.Scheme == "tproxy" {
+			isUpstreamTProxyAlive = true
+		}
+	}
+
+	if !isUpstreamTProxyAlive {
+		if err := startTransparent(); err != nil {
+			return fmt.Errorf("failed to start transparent proxy: %v", err)
+		}
+	} else {
+		Debugf("Upstream provides tproxy directly and is ALIVE: %s, not starting local transparent proxy in server mode", best)
+	}
+
+	if err := selfHeal(); err != nil {
+		return fmt.Errorf("initialization failed: %v. Please run 'sudo vproxy init' to set up capabilities", err)
+	}
+
+	a.degraded = false
+	a.transparentActive = true
+	return nil
+}
+
 func (a *App) monitorNetwork(sm *ServerManager) {
 	wasOffline := false
 	healTicker := time.NewTicker(15 * time.Minute)
@@ -775,8 +875,10 @@ func (a *App) monitorNetwork(sm *ServerManager) {
 	for {
 		select {
 		case <-healTicker.C:
-			if err := a.SelfHeal(); err != nil {
-				Errorf("Periodic SelfHeal failed: %v", err)
+			if a.IsTransparentActive() {
+				if err := a.SelfHeal(); err != nil {
+					Errorf("Periodic SelfHeal failed: %v", err)
+				}
 			}
 		case <-time.After(15 * time.Second):
 			d := net.Dialer{

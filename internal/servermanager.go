@@ -22,8 +22,19 @@ type ServerManager struct {
 	mu           sync.RWMutex
 	testInterval time.Duration
 	testTimeout  time.Duration
+	onActive     func(addr string)
 	stopChan     chan struct{}
 	stopOnce     sync.Once
+}
+
+// SetOnActive registers a callback invoked when an upstream becomes active.
+func (sm *ServerManager) SetOnActive(fn func(addr string)) {
+	if sm == nil {
+		return
+	}
+	sm.mu.Lock()
+	sm.onActive = fn
+	sm.mu.Unlock()
 }
 
 // NewServerManager creates a new ServerManager.
@@ -286,11 +297,15 @@ func (sm *ServerManager) testServers() {
 		}
 	}
 
+	var notifyAddr string
+	var onActive func(string)
 	sm.mu.Lock()
 	if foundAddr != "" {
 		if sm.activeServer != foundAddr {
 			sm.activeServer = foundAddr
 			log.Printf("ServerManager: Active server set to %s", sm.activeServer)
+			notifyAddr = foundAddr
+			onActive = sm.onActive
 		}
 	} else {
 		if len(servers) > 0 {
@@ -302,4 +317,8 @@ func (sm *ServerManager) testServers() {
 		}
 	}
 	sm.mu.Unlock()
+
+	if notifyAddr != "" && onActive != nil {
+		onActive(notifyAddr)
+	}
 }

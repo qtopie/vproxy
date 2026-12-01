@@ -48,4 +48,28 @@ grep -q "^confinement: classic$" "$SNAP_FILE"
 grep -q "^  vproxy:$" "$SNAP_FILE"
 grep -q "^  vproxy-gui:$" "$SNAP_FILE"
 
+echo "=== 5. Test build-deb.sh and gen-apt-repo.sh ==="
+MOCK_BIN_DIR="${TMP_OUT}/mock-bins"
+mkdir -p "$MOCK_BIN_DIR"
+printf '#!/bin/sh\necho vproxy\n' > "${MOCK_BIN_DIR}/vproxy"
+printf '#!/bin/sh\necho vproxy-gui\n' > "${MOCK_BIN_DIR}/vproxy-gui"
+chmod +x "${MOCK_BIN_DIR}/vproxy" "${MOCK_BIN_DIR}/vproxy-gui"
+
+DEB_OUT="${TMP_OUT}/debs"
+"$ROOT_DIR/scripts/build-deb.sh" "v1.2.3" "amd64" "${MOCK_BIN_DIR}/vproxy" "${MOCK_BIN_DIR}/vproxy-gui" "$DEB_OUT"
+DEB_FILE="${DEB_OUT}/vproxy-gui_1.2.3_amd64.deb"
+test -f "$DEB_FILE"
+dpkg-deb -I "$DEB_FILE" | grep -q "Package: vproxy-gui"
+dpkg-deb -c "$DEB_FILE" | grep -q "./usr/bin/vproxy"
+dpkg-deb -c "$DEB_FILE" | grep -q "./usr/bin/vproxy-gui"
+dpkg-deb -c "$DEB_FILE" | grep -q "./usr/share/applications/vproxy-gui.desktop"
+
+if command -v dpkg-scanpackages >/dev/null 2>&1; then
+  APT_OUT="${TMP_OUT}/apt-site"
+  "$ROOT_DIR/scripts/gen-apt-repo.sh" "$DEB_OUT" "$APT_OUT"
+  test -f "${APT_OUT}/dists/stable/Release"
+  test -f "${APT_OUT}/dists/stable/main/binary-amd64/Packages.gz"
+  test -f "${APT_OUT}/index.html"
+fi
+
 echo "✅ All packaging tests passed!"
