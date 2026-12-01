@@ -39,16 +39,7 @@ grep -q 'sha256 "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
 grep -q 'version "1.2.3"' "${TMP_OUT}/homebrew/Casks/vproxy-gui.rb"
 grep -q 'arm:   "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"' "${TMP_OUT}/homebrew/Casks/vproxy-gui.rb"
 
-echo "=== 4. Test snap/snapcraft.yaml structure ==="
-SNAP_FILE="${ROOT_DIR}/snap/snapcraft.yaml"
-test -f "$SNAP_FILE"
-grep -q "^name: vproxy-gui$" "$SNAP_FILE"
-grep -q "^base: core24$" "$SNAP_FILE"
-grep -q "^confinement: classic$" "$SNAP_FILE"
-grep -q "^  vproxy:$" "$SNAP_FILE"
-grep -q "^  vproxy-gui:$" "$SNAP_FILE"
-
-echo "=== 5. Test build-deb.sh and gen-apt-repo.sh ==="
+echo "=== 4. Test build-deb.sh and gen-apt-repo.sh ==="
 MOCK_BIN_DIR="${TMP_OUT}/mock-bins"
 mkdir -p "$MOCK_BIN_DIR"
 printf '#!/bin/sh\necho vproxy\n' > "${MOCK_BIN_DIR}/vproxy"

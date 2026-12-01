@@ -250,14 +250,15 @@ brew install --cask --no-quarantine qtopie/tap/vproxy-gui
 ```
 > **Note for macOS:** `vproxy` and `vproxy-gui` are currently unsigned. If macOS Gatekeeper blocks execution, allow it in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine /path/to/vproxy-gui`. Running `sudo vproxy init` also requires administrator privileges for `utun` and routing table setup.
 
-### 4. Ubuntu (Snap)
+### 4. Ubuntu / Debian (APT / `.deb`)
 ```bash
-# Classic confinement is required for Cgroup/eBPF/iptables transparent proxying
-sudo snap install vproxy-gui --classic
+# Install via GitHub Pages APT repository
+echo "deb [trusted=yes] https://qtopie.github.io/vproxy stable main" | sudo tee /etc/apt/sources.list.d/vproxy.list
+sudo apt update && sudo apt install -y vproxy-gui
 ```
-Or install from a downloaded `.snap` release artifact:
+Or install directly from a downloaded `.deb` release artifact:
 ```bash
-sudo snap install --dangerous --classic vproxy-gui_*.snap
+sudo apt install ./vproxy-gui_*_amd64.deb
 ```
 
 ---

@@ -5,7 +5,7 @@
 1. **直接下载安装（Direct Download & One-Line Install）**：GitHub Releases 原生二进制压缩包 + SHA256 校验 + Linux/macOS (`scripts/install.sh`) 与 Windows (`scripts/install.ps1`) 一键安装脚本。
 2. **Windows Winget (`winget`)**：标准三文件 Manifest 模板与自动生成脚本（`packaging/winget/` + `scripts/gen-winget.sh`）。
 3. **macOS Homebrew (`brew`)**：CLI Formula 与 GUI Cask 模板及自动生成脚本（`packaging/homebrew/` + `scripts/gen-homebrew.sh`）。
-4. **Ubuntu Snap (`snap`)**：标准 `snap/snapcraft.yaml` 打包配置（支持 `vproxy` CLI/Daemon 与 `vproxy-gui` 桌面入口），并产出可离线安装的 `.snap` 包。
+4. **Debian/Ubuntu APT / `.deb`**：原生 `.deb` 打包脚本（`scripts/build-deb.sh`）与 GitHub Pages APT 仓库生成脚本（`scripts/gen-apt-repo.sh`）。
 
 ---
 
@@ -13,8 +13,6 @@
 
 ```text
 vproxy/
-├── snap/
-│   └── snapcraft.yaml                  # Ubuntu Snap 打包清单 (classic confinement)
 ├── packaging/
 │   ├── winget/
 │   │   ├── qtopie.vproxy.yaml          # Winget 主版本清单模板
@@ -26,6 +24,8 @@ vproxy/
 ├── scripts/
 │   ├── install.sh                      # Linux/macOS 一键下载校验安装脚本
 │   ├── install.ps1                     # Windows PowerShell 一键下载校验安装脚本
+│   ├── build-deb.sh                    # Debian/Ubuntu .deb 打包脚本
+│   ├── gen-apt-repo.sh                 # GitHub Pages APT 仓库生成脚本
 │   ├── gen-winget.sh                   # 基于版本与 checksums.txt 生成 Winget Manifest
 │   └── gen-homebrew.sh                 # 基于版本与 checksums.txt 生成 Brew Formula/Cask
 └── .github/workflows/release.yml       # 多平台原生构建 (CLI + GUI) 与分发产物发布
@@ -61,21 +61,16 @@ vproxy/
 - **When** 运行 `scripts/gen-homebrew.sh <version> <checksums_file> <out_dir>`
 - **Then** 生成有效的 `Formula/vproxy.rb` 与 `Casks/vproxy-gui.rb`，精确填充对应架构的 URL 与小写 SHA256 哈希。
 
-#### Scenario 5: [SPEC-DIST-005] Ubuntu Snap 声明文件 (`snap/snapcraft.yaml`)
-- **Given** `snap/snapcraft.yaml` 配置
-- **When** 校验其结构与字段
-- **Then** 包含 `name: vproxy-gui`、`confinement: classic`、`base: core24`，声明 `vproxy` 与 `vproxy-gui` 两个 `apps` 入口以及 `amd64`/`arm64` 架构支持。
-
 ---
 
 ### Feature: CI/CD 多平台自动化构建
 
-#### Scenario 6: [SPEC-DIST-006] GitHub Actions 多平台 CLI + GUI 产物发布
+#### Scenario 5: [SPEC-DIST-006] GitHub Actions 多平台 CLI + GUI 产物发布
 - **Given** 推送 `v*` 标签触发 `.github/workflows/release.yml`
 - **When** CI 流水线执行完成
-- **Then** 在原有的 Linux/macOS/Windows CLI 产物之外，分别在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上原生构建 `vproxy-gui` 产物、生成 Winget/Homebrew 清单包并统一上传至 GitHub Release；若配置了对应密钥则自动发布至 Snap Store / Homebrew Tap。
+- **Then** 在原有的 Linux/macOS/Windows CLI 产物之外，分别在 `ubuntu-latest`、`macos-latest`、`windows-latest` 上原生构建 `vproxy-gui` 产物、生成 `.deb` 与 Winget/Homebrew 清单包并统一上传至 GitHub Release，同时将 APT 仓库推送至 `gh-pages` 分支；若配置了对应密钥则自动发布至 Homebrew Tap / Winget。
 
-#### Scenario 7: [SPEC-DIST-007] Debian/Ubuntu `.deb` 打包与 GitHub Pages APT 源发布
+#### Scenario 6: [SPEC-DIST-007] Debian/Ubuntu `.deb` 打包与 GitHub Pages APT 源发布
 - **Given** 已编译的 Linux `vproxy` 与 `vproxy-gui` 二进制及版本号（如 `v1.2.0`）
 - **When** 运行 `scripts/build-deb.sh` 与 `scripts/gen-apt-repo.sh`
 - **Then** 生成包含 `/usr/bin/vproxy`、`/usr/bin/vproxy-gui`、`.desktop` 桌面快捷方式与图标的 `.deb` 包，并生成包含 `dists/stable/Release`、`Packages.gz` 及安装指引 `index.html` 的标准 APT 仓库目录，由 CI 推送至 `gh-pages` 分支。
