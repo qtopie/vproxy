@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	SidecarPluginID   = "com.qtopie.vproxy"
+	SidecarPluginID   = "rw.qtopie.cosmos.vproxy"
 	SidecarPluginName = "VProxy Network Proxy"
 
 	TopicProxyRegistered   = "cluster.proxy.registered"

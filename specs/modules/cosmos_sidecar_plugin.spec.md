@@ -20,7 +20,7 @@
 ## 2. Interface / API Contract
 
 ### 2.1 插件身份与清单
-- **Plugin ID**: `com.qtopie.vproxy`
+- **Plugin ID**: `rw.qtopie.cosmos.vproxy`
 - **Name**: `VProxy Network Proxy`
 - **Type**: `pluginsdk.TypeSidecar`
 - **Capabilities**: 仅 `lifecycle`（不包含 `ui`）
@@ -44,7 +44,7 @@
 - **数据结构 (`ProxyEndpointRecord`)**:
   ```json
   {
-    "plugin_id": "com.qtopie.vproxy",
+    "plugin_id": "rw.qtopie.cosmos.vproxy",
     "node_id": "<hostname-or-node-id>",
     "http_proxy": "http://<advertise_host>:<http_port>",
     "socks_proxy": "socks5://<advertise_host>:<socks_port>",

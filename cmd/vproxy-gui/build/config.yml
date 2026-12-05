@@ -4,7 +4,7 @@ version: '3'
 info:
   companyName: "qtopie"
   productName: "vproxy"
-  productIdentifier: "com.qtopie.vproxy"
+  productIdentifier: "rw.qtopie.cosmos.vproxy"
   description: "vproxy Desktop Console"
   version: "0.1.0"
 
