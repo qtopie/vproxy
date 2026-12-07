@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -262,12 +264,112 @@ func (a *App) RunServer() {
 	sm.Stop()
 }
 
+func (a *App) resolveLocalPorts() {
+	if a.Config == nil {
+		return
+	}
+	if a.Config.SocksPort != nil && a.LocalSocks == 0 {
+		a.LocalSocks = *a.Config.SocksPort
+	}
+	if a.Config.HttpPort != nil && a.LocalHTTP == 8118 {
+		a.LocalHTTP = *a.Config.HttpPort
+	}
+}
+
+func normalizeCommandName(cmdName string) string {
+	slashPath := strings.ReplaceAll(cmdName, "\\", "/")
+	base := strings.ToLower(path.Base(slashPath))
+	return strings.TrimSuffix(base, ".exe")
+}
+
+func hasEnvKey(env []string, key string) bool {
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			if runtime.GOOS == "windows" {
+				if strings.EqualFold(k, key) {
+					return true
+				}
+			} else if k == key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func setEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	for i, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			match := k == key
+			if runtime.GOOS == "windows" {
+				match = strings.EqualFold(k, key)
+			}
+			if match {
+				env[i] = prefix + value
+				return env
+			}
+		}
+	}
+	return append(env, prefix+value)
+}
+
+func escapeSingleQuotesForSh(s string) string {
+	return strings.ReplaceAll(s, "'", "'\\''")
+}
+
+// BuildGitEnv returns an environment slice configured for git (HTTPS + SSH via vproxy connect).
+func BuildGitEnv(baseEnv []string, httpProxy, socksProxy, vproxyExe string) []string {
+	env := make([]string, len(baseEnv))
+	copy(env, baseEnv)
+
+	if httpProxy != "" {
+		env = setEnv(env, "http_proxy", httpProxy)
+		env = setEnv(env, "https_proxy", httpProxy)
+		env = setEnv(env, "HTTP_PROXY", httpProxy)
+		env = setEnv(env, "HTTPS_PROXY", httpProxy)
+		env = setEnv(env, "VPROXY_HTTP_ADDR", httpProxy)
+	}
+	env = setEnv(env, "VPROXY_WRAPPER", "1")
+	if socksProxy != "" {
+		env = setEnv(env, "all_proxy", socksProxy)
+		env = setEnv(env, "ALL_PROXY", socksProxy)
+	}
+	if !hasEnvKey(env, "GIT_SSH_COMMAND") && vproxyExe != "" {
+		slashExe := strings.ReplaceAll(filepath.ToSlash(vproxyExe), "\\", "/")
+		proxyCmd := fmt.Sprintf("\"%s\" connect %%h %%p", escapeSingleQuotesForSh(slashExe))
+		gitSSHCmd := fmt.Sprintf("ssh -o ProxyCommand='%s'", proxyCmd)
+		env = setEnv(env, "GIT_SSH_COMMAND", gitSSHCmd)
+	}
+	noProxy := "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16"
+	env = setEnv(env, "no_proxy", noProxy)
+	env = setEnv(env, "NO_PROXY", noProxy)
+	return env
+}
+
+// BuildSSHArgs prepends -o ProxyCommand="<vproxy> connect %h %p" unless ProxyCommand or -J is already specified.
+func BuildSSHArgs(cmdArgs []string, vproxyExe string) []string {
+	if vproxyExe == "" {
+		return cmdArgs
+	}
+	for _, arg := range cmdArgs {
+		lower := strings.ToLower(arg)
+		if arg == "-J" || strings.HasPrefix(arg, "-J") || strings.Contains(lower, "proxycommand") {
+			return cmdArgs
+		}
+	}
+	slashExe := strings.ReplaceAll(filepath.ToSlash(vproxyExe), "\\", "/")
+	proxyOpt := fmt.Sprintf(`ProxyCommand="%s" connect %%h %%p`, slashExe)
+	return append([]string{"-o", proxyOpt}, cmdArgs...)
+}
+
 func (a *App) RunWrapper(args []string) {
+	a.resolveLocalPorts()
 	cmdName := args[0]
 	cmdArgs := args[1:]
 	Debugf("running command %v", args)
 
-	baseName := filepath.Base(cmdName)
+	normalizedCmd := normalizeCommandName(cmdName)
 	isTUN := os.Getenv("VP_USE_TUN") == "1"
 	needsEbpf := true
 	needsTransparent := true
@@ -275,8 +377,8 @@ func (a *App) RunWrapper(args []string) {
 	if isTUN {
 		needsEbpf = false
 	} else {
-		switch baseName {
-		case "curl", "git", "code", "gemini", "test_ebpf", "test_tproxy":
+		switch normalizedCmd {
+		case "curl", "git", "ssh", "code", "gemini", "test_ebpf", "test_tproxy":
 			// Tools in this list should NOT be intercepted by eBPF/iptables.
 			// They are either proxy-aware (via env vars) or part of the test suite.
 			// 'gemini' uses standard HTTP_PROXY/HTTPS_PROXY.
@@ -308,14 +410,33 @@ func (a *App) RunWrapper(args []string) {
 	// upstream probe (~5s) and bridge startup conflicts with the daemon's bindings.
 	if skipPrivileged && !needsEbpf && needsBridges && !isTUN {
 		directHTTPProxy := fmt.Sprintf("http://127.0.0.1:%d", a.LocalHTTP)
+		wrapperHTTPProxy := fmt.Sprintf("http://vproxy-wrapper:1@127.0.0.1:%d", a.LocalHTTP)
 		Debugf("Fast-path: background daemon detected, using existing HTTP bridge at %s", directHTTPProxy)
-		env := os.Environ()
-		env = append(env, fmt.Sprintf("http_proxy=%s", directHTTPProxy))
-		env = append(env, fmt.Sprintf("https_proxy=%s", directHTTPProxy))
-		env = append(env, fmt.Sprintf("HTTP_PROXY=%s", directHTTPProxy))
-		env = append(env, fmt.Sprintf("HTTPS_PROXY=%s", directHTTPProxy))
-		env = a.appendNoProxyEnv(env)
-		cmd := exec.Command(cmdName, cmdArgs...)
+		var env []string
+		runArgs := cmdArgs
+		if normalizedCmd == "git" {
+			socksProxy := ""
+			if a.LocalSocks > 0 {
+				socksProxy = fmt.Sprintf("socks5://127.0.0.1:%d", a.LocalSocks)
+			}
+			exePath, _ := os.Executable()
+			env = BuildGitEnv(os.Environ(), wrapperHTTPProxy, socksProxy, exePath)
+			env = setEnv(env, "VPROXY_HTTP_ADDR", directHTTPProxy)
+		} else if normalizedCmd == "ssh" {
+			exePath, _ := os.Executable()
+			runArgs = BuildSSHArgs(cmdArgs, exePath)
+			env = setEnv(os.Environ(), "VPROXY_HTTP_ADDR", directHTTPProxy)
+			env = setEnv(env, "VPROXY_WRAPPER", "1")
+		} else {
+			env = os.Environ()
+			env = append(env, fmt.Sprintf("http_proxy=%s", wrapperHTTPProxy))
+			env = append(env, fmt.Sprintf("https_proxy=%s", wrapperHTTPProxy))
+			env = append(env, fmt.Sprintf("HTTP_PROXY=%s", wrapperHTTPProxy))
+			env = append(env, fmt.Sprintf("HTTPS_PROXY=%s", wrapperHTTPProxy))
+			env = append(env, "VPROXY_WRAPPER=1")
+			env = a.appendNoProxyEnv(env)
+		}
+		cmd := exec.Command(cmdName, runArgs...)
 		cmd.Env = env
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -584,9 +705,8 @@ func (a *App) RunWrapper(args []string) {
 	var finalSocksProxy string
 
 	var isHTTPTool bool
-	baseName = filepath.Base(cmdName)
-	switch baseName {
-	case "curl", "git", "gemini":
+	switch normalizedCmd {
+	case "curl", "git", "ssh", "gemini":
 		// 'agy' is excluded here to ensure it doesn't get HTTP_PROXY env vars
 		// that might conflict with its transparent proxying requirement.
 		isHTTPTool = true
@@ -625,13 +745,22 @@ func (a *App) RunWrapper(args []string) {
 	}
 
 	var newArgs []string
-	switch baseName {
+	switch normalizedCmd {
 	case "curl":
 		newArgs = append([]string{"-x", finalHTTPProxy}, cmdArgs...)
 	case "code":
 		// VS Code uses --proxy-server argument
 		newArgs = append([]string{fmt.Sprintf("--proxy-server=%s", finalHTTPProxy)}, cmdArgs...)
-	case "git", "gemini":
+	case "git":
+		exePath, _ := os.Executable()
+		env = BuildGitEnv(env, finalHTTPProxy, finalSocksProxy, exePath)
+		newArgs = cmdArgs
+	case "ssh":
+		exePath, _ := os.Executable()
+		env = setEnv(env, "VPROXY_HTTP_ADDR", finalHTTPProxy)
+		env = setEnv(env, "VPROXY_WRAPPER", "1")
+		newArgs = BuildSSHArgs(cmdArgs, exePath)
+	case "gemini":
 		// 'agy' uses transparent proxy, so it doesn't need HTTP_PROXY env vars.
 		env = append(env, fmt.Sprintf("http_proxy=%s", finalHTTPProxy))
 		env = append(env, fmt.Sprintf("https_proxy=%s", finalHTTPProxy))
@@ -701,12 +830,7 @@ func (a *App) appendNoProxyEnv(env []string) []string {
 }
 
 func (a *App) setupServices() (*ServerManager, *ProxyHandler) {
-	if a.Config.SocksPort != nil && a.LocalSocks == 0 {
-		a.LocalSocks = *a.Config.SocksPort
-	}
-	if a.Config.HttpPort != nil && a.LocalHTTP == 8118 {
-		a.LocalHTTP = *a.Config.HttpPort
-	}
+	a.resolveLocalPorts()
 
 	sm := NewServerManager(a.Config.Upstreams, time.Duration(a.Config.TestInterval)*time.Second, 5*time.Second)
 	if sm == nil {

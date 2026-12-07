@@ -739,6 +739,38 @@ func (c *peekedConn) Read(p []byte) (n int, err error) {
 
 var traceCounter uint64
 
+const wrapperProxyAuthHeader = "Basic dnByb3h5LXdyYXBwZXI6MQ==" // base64("vproxy-wrapper:1")
+
+func isWrapperProxyRequest(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	isWrapper := false
+	if req.Header.Get("X-Vproxy-Wrapper") == "1" {
+		req.Header.Del("X-Vproxy-Wrapper")
+		isWrapper = true
+	}
+	if req.Header.Get("Proxy-Authorization") == wrapperProxyAuthHeader {
+		req.Header.Del("Proxy-Authorization")
+		isWrapper = true
+	}
+	return isWrapper
+}
+
+func resolveForwardAction(rm *RuleManager, host string, port int, process string, pid int, forceProxyOnFinal bool) (RuleAction, string) {
+	if rm == nil {
+		if forceProxyOnFinal {
+			return ActionProxy, "FINAL"
+		}
+		return ActionDirect, "FINAL"
+	}
+	action, targetRule, isFinal := rm.MatchContextWithFinal(MatchContext{Host: host, Port: port, Process: process, PID: pid})
+	if forceProxyOnFinal && action == ActionDirect && isFinal {
+		return ActionProxy, "FINAL"
+	}
+	return action, targetRule
+}
+
 func (ph *ProxyHandler) serveHTTP(ln net.Listener) {
 	if ln == nil {
 		return
@@ -767,6 +799,7 @@ func (ph *ProxyHandler) serveHTTP(ln net.Listener) {
 			if h, _, err := net.SplitHostPort(req.Host); err == nil {
 				hostOnly = h
 			}
+			isWrapper := isWrapperProxyRequest(req)
 
 			// 1. Plain HTTP proxy request (e.g. GET http://... or GET /...)
 			if req.Method != http.MethodConnect {
@@ -797,7 +830,7 @@ func (ph *ProxyHandler) serveHTTP(ln net.Listener) {
 					res.Write(conn)
 					return
 				}
-				ph.forwardPlainHTTPRequest(conn, req, hostOnly, process, pid)
+				ph.forwardPlainHTTPRequestWithOptions(conn, req, hostOnly, process, pid, isWrapper)
 				return
 			}
 
@@ -858,7 +891,7 @@ func (ph *ProxyHandler) serveHTTP(ln net.Listener) {
 			}
 
 			clientBuffered := &peekedConn{Reader: reader, Conn: conn}
-			ph.forward(clientBuffered, req.Host)
+			ph.forwardWithOptions(clientBuffered, req.Host, isWrapper)
 		}(conn)
 	}
 }
@@ -1154,11 +1187,15 @@ func (ph *ProxyHandler) forwardRewriteRequest(client net.Conn, req *http.Request
 }
 
 func (ph *ProxyHandler) forwardPlainHTTPRequest(client net.Conn, req *http.Request, hostOnly string, process string, pid int) {
+	ph.forwardPlainHTTPRequestWithOptions(client, req, hostOnly, process, pid, false)
+}
+
+func (ph *ProxyHandler) forwardPlainHTTPRequestWithOptions(client net.Conn, req *http.Request, hostOnly string, process string, pid int, forceProxyOnFinal bool) {
 	target := req.Host
 	if !strings.Contains(target, ":") {
 		target = net.JoinHostPort(target, "80")
 	}
-	serverConn, err := ph.dialTarget(target, process, pid)
+	serverConn, err := ph.dialTargetWithOptions(target, process, pid, forceProxyOnFinal)
 	if err != nil {
 		res := http.Response{StatusCode: http.StatusBadGateway, ProtoMajor: 1, ProtoMinor: 1}
 		res.Write(client)
@@ -1208,13 +1245,17 @@ func (ph *ProxyHandler) dialTargetTLS(target string, process string, pid int) (*
 }
 
 func (ph *ProxyHandler) dialTarget(target string, process string, pid int) (net.Conn, error) {
+	return ph.dialTargetWithOptions(target, process, pid, false)
+}
+
+func (ph *ProxyHandler) dialTargetWithOptions(target string, process string, pid int, forceProxyOnFinal bool) (net.Conn, error) {
 	if ph.isLocalRelay(process, pid) {
 		Debugf("[Dial] Target %s initiated by local relay process %s (PID: %d), routing directly to avoid loop", target, process, pid)
 		return ph.dialDirect(target)
 	}
 	host, portStr, _ := net.SplitHostPort(target)
 	port, _ := strconv.Atoi(portStr)
-	action, _ := ph.rm.MatchContext(MatchContext{Host: host, Port: port, Process: process, PID: pid})
+	action, _ := resolveForwardAction(ph.rm, host, port, process, pid, forceProxyOnFinal)
 	if action == ActionDirect {
 		Debugf("[Dial] Target %s matches DIRECT rule, dialing directly", target)
 		return ph.dialDirect(target)
@@ -1371,6 +1412,10 @@ func (ph *ProxyHandler) dialTargetUDP(target string, process string, pid int) (n
 }
 
 func (ph *ProxyHandler) forward(conn net.Conn, target string) {
+	ph.forwardWithOptions(conn, target, false)
+}
+
+func (ph *ProxyHandler) forwardWithOptions(conn net.Conn, target string, forceProxyOnFinal bool) {
 	// Restore domain from Fake-IP if necessary
 	isFakeIP := false
 	if dns.GlobalPool != nil {
@@ -1468,8 +1513,9 @@ func (ph *ProxyHandler) forward(conn net.Conn, target string) {
 	isInterceptAction := false
 	var matchedRuleType, matchedRuleAction string
 	var forwardAction RuleAction
-	if ph.rm != nil {
-		action, targetRule := ph.rm.MatchContext(MatchContext{Host: host, Process: process, PID: pid})
+	if ph.rm != nil || forceProxyOnFinal {
+		pInt, _ := strconv.Atoi(port)
+		action, targetRule := resolveForwardAction(ph.rm, host, pInt, process, pid, forceProxyOnFinal)
 		forwardAction = action
 		isInterceptAction = (action == ActionIntercept || action == ActionMap)
 		matchedRuleAction = action.String()
@@ -1543,7 +1589,7 @@ func (ph *ProxyHandler) forward(conn net.Conn, target string) {
 		)
 	}
 
-	rc, err := ph.dialTarget(target, process, pid)
+	rc, err := ph.dialTargetWithOptions(target, process, pid, forceProxyOnFinal)
 	if err != nil {
 		if dialSpan != nil {
 			dialSpan.RecordError(err)

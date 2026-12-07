@@ -285,36 +285,45 @@ func (rm *RuleManager) MatchURL(url string) (RuleAction, string) {
 
 // MatchContext matches a request context against the rules.
 func (rm *RuleManager) MatchContext(ctx MatchContext) (RuleAction, string) {
-	action, target := rm.doMatchContext(ctx)
+	action, target, _ := rm.doMatchContext(ctx)
 	if IsVerbose() {
 		Debugf("Router: Match %s (Port: %d, Process: %s, URL: %s) -> %s (Target: %s)", ctx.Host, ctx.Port, ctx.Process, ctx.URL, action, target)
 	}
 	return action, target
 }
 
-func (rm *RuleManager) doMatchContext(ctx MatchContext) (RuleAction, string) {
+// MatchContextWithFinal matches a request context and reports whether the result came from the default FINAL fallback.
+func (rm *RuleManager) MatchContextWithFinal(ctx MatchContext) (RuleAction, string, bool) {
+	action, target, isFinal := rm.doMatchContext(ctx)
+	if IsVerbose() {
+		Debugf("Router: Match %s (Port: %d, Process: %s, URL: %s) -> %s (Target: %s, Final: %v)", ctx.Host, ctx.Port, ctx.Process, ctx.URL, action, target, isFinal)
+	}
+	return action, target, isFinal
+}
+
+func (rm *RuleManager) doMatchContext(ctx MatchContext) (RuleAction, string, bool) {
 	rm.mu.RLock()
 	defer rm.mu.RUnlock()
 
 	// 0. Always direct for DNS to avoid UDP relay issues with some upstreams
 	if rm.directDNS && ctx.Port == 53 {
-		return ActionDirect, ""
+		return ActionDirect, "", false
 	}
 
 	// 1. Check for localhost and loopback IP
 	if ctx.Host == "localhost" || ctx.Host == "127.0.0.1" || ctx.Host == "::1" {
-		return ActionDirect, ""
+		return ActionDirect, "", false
 	}
 
 	// 2. Check for IP and special ranges (remote_lans take precedence over default private IP bypass)
 	if ip := net.ParseIP(ctx.Host); ip != nil {
 		for _, ipNet := range rm.remoteLANs {
 			if ipNet != nil && ipNet.Contains(ip) {
-				return ActionProxy, ""
+				return ActionProxy, "", false
 			}
 		}
 		if isPrivateIP(ip) {
-			return ActionDirect, ""
+			return ActionDirect, "", false
 		}
 	}
 
@@ -323,11 +332,11 @@ func (rm *RuleManager) doMatchContext(ctx MatchContext) (RuleAction, string) {
 		switch rule.Type {
 		case RuleTypePID:
 			if ctx.PID != 0 && ctx.PID == rule.PID {
-				return rule.Action, rule.Target
+				return rule.Action, rule.Target, false
 			}
 		case RuleTypeProcess:
 			if ctx.Process != "" && (ctx.Process == rule.Pattern || strings.Contains(strings.ToLower(ctx.Process), strings.ToLower(rule.Pattern))) {
-				return rule.Action, rule.Target
+				return rule.Action, rule.Target, false
 			}
 		case RuleTypeDomain:
 			if ctx.Host == "" {
@@ -337,25 +346,25 @@ func (rm *RuleManager) doMatchContext(ctx MatchContext) (RuleAction, string) {
 			if strings.HasPrefix(rule.Pattern, ".") { // e.g., .google.com
 				trimmedPattern := strings.TrimPrefix(rule.Pattern, ".")
 				if host == trimmedPattern || strings.HasSuffix(host, rule.Pattern) {
-					return rule.Action, rule.Target
+					return rule.Action, rule.Target, false
 				}
 			} else { // e.g., example.com
 				if host == rule.Pattern || strings.HasSuffix(host, "."+rule.Pattern) {
-					return rule.Action, rule.Target
+					return rule.Action, rule.Target, false
 				}
 			}
 		case RuleTypeURL:
 			if ctx.URL != "" {
 				// Simple prefix or contains match for URL
 				if strings.HasPrefix(ctx.URL, rule.Pattern) || strings.Contains(ctx.URL, rule.Pattern) {
-					return rule.Action, rule.Target
+					return rule.Action, rule.Target, false
 				}
 			} else if ctx.Host != "" {
 				// At connection level (CONNECT), we only have Host.
 				// If a MAP rule's pattern contains this host, we return ActionMap
 				// to trigger MITM so we can match the full URL later.
 				if strings.Contains(rule.Pattern, ctx.Host) {
-					return rule.Action, rule.Target
+					return rule.Action, rule.Target, false
 				}
 			}
 		case RuleTypeIPCIDR:
@@ -364,12 +373,12 @@ func (rm *RuleManager) doMatchContext(ctx MatchContext) (RuleAction, string) {
 				continue
 			}
 			if ip := net.ParseIP(ctx.Host); ip != nil && rule.CIDR.Contains(ip) {
-				return rule.Action, rule.Target
+				return rule.Action, rule.Target, false
 			}
 		}
 	}
 	// Default to PROXY if no specific rule matches
-	return rm.defaultAction, ""
+	return rm.defaultAction, "", true
 }
 
 // isPrivateIP checks if an IP address is a private, loopback, or link-local address.

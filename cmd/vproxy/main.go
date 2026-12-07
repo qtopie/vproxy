@@ -61,6 +61,18 @@ func main() {
 		printVersion()
 		return
 
+	case "connect":
+		host, port, proxyAddr, err := parseConnectArgs(args[1:], *localHTTP)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "vproxy connect: %v\n", err)
+			os.Exit(1)
+		}
+		if err := runConnect(host, port, proxyAddr, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "vproxy connect: %v\n", err)
+			os.Exit(1)
+		}
+		return
+
 	case "status":
 		fmt.Printf("vproxy status:\n")
 
@@ -193,6 +205,7 @@ func printUsage() {
 	fmt.Println("Usage: vproxy [options] <command> [args...]")
 	fmt.Println("\nCommands:")
 	fmt.Println("  version       Display version information")
+	fmt.Println("  connect       Bridge stdin/stdout over HTTP CONNECT (for SSH ProxyCommand)")
 	fmt.Println("  start         Run vproxy server in foreground (includes Web UI)")
 	fmt.Println("  init          Perform privileged setup and start background daemon")
 	fmt.Println("  stop          Stop the background daemon")
