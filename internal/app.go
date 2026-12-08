@@ -363,6 +363,113 @@ func BuildSSHArgs(cmdArgs []string, vproxyExe string) []string {
 	return append([]string{"-o", proxyOpt}, cmdArgs...)
 }
 
+var getPIDFilePath = GetPIDFilePath
+
+func shouldUseTransparentWrapperFastPath(skipPrivileged, needsEbpf, needsTransparent bool) bool {
+	return skipPrivileged && needsEbpf && needsTransparent
+}
+
+func (a *App) attachToVProxyCgroup(cmdName string, skipPrivileged, needsEbpf bool) {
+	if !needsEbpf || a.Config.EnableEbpf == nil || !*a.Config.EnableEbpf || runtime.GOOS != "linux" {
+		return
+	}
+	if err := cgroup.MoveProcessToVProxyCgroup(os.Getpid()); err != nil {
+		Debugf("Direct cgroup migration failed (%v), trying IPC attach...", err)
+		if ipcErr := ipc.RequestAttachWithRetry(os.Getpid(), 3, 100*time.Millisecond); ipcErr != nil {
+			Debugf("IPC attach failed: %v", ipcErr)
+
+			// TRIGGER SELF-HEAL: If IPC attach fails, the environment might be tampered.
+			// Request the daemon to repair itself.
+			if skipPrivileged {
+				Infof("Environment seems tampered, requesting daemon to self-heal...")
+				if repairErr := ipc.RequestRepair(); repairErr == nil {
+					// Retry attach once after repair
+					ipcErr = ipc.RequestAttachWithRetry(os.Getpid(), 2, 100*time.Millisecond)
+				}
+			}
+
+			if ipcErr != nil {
+				if !skipPrivileged && needsEbpf {
+					msg := "vproxy process migration failed! Please initialize the environment by running: 'sudo vproxy init'"
+					Fatal(msg)
+				} else {
+					// If we failed to move to cgroup, it's not always fatal if skipPrivileged is true (maybe already there)
+					// but for tests it might be an issue.
+					msg := fmt.Sprintf("WARNING: Failed to move %s to vproxy cgroup via direct write or IPC: %v. Transparent proxying might NOT work.", cmdName, ipcErr)
+					Debugf(msg)
+				}
+			}
+		} else {
+			Debugf("Successfully moved process %d (%s) to vproxy cgroup via IPC", os.Getpid(), cmdName)
+		}
+	} else {
+		Debugf("Successfully moved process %d (%s) to vproxy cgroup via direct write", os.Getpid(), cmdName)
+	}
+}
+
+func (a *App) buildTransparentWrapperEnv() []string {
+	env := os.Environ()
+	if IsVerbose() {
+		if err := mitm.EnsureCA(); err == nil {
+			caPath := mitm.GetCACertPath()
+			env = append(env, fmt.Sprintf("SSL_CERT_FILE=%s", caPath))
+			// Node.js specific CA support
+			env = append(env, fmt.Sprintf("NODE_EXTRA_CA_CERTS=%s", caPath))
+			Debugf("Tracing CA injected into environment: SSL_CERT_FILE=%s, NODE_EXTRA_CA_CERTS=%s", caPath, caPath)
+		} else {
+			Errorf("Failed to initialize dynamic CA: %v", err)
+		}
+	}
+
+	// Inject proxy environment variables so downstream child processes running under this tool also inherit proxy support
+	httpPort := a.LocalHTTP
+	socksPort := a.LocalSocks
+	if httpPort > 0 {
+		httpProxy := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
+		env = append(env,
+			fmt.Sprintf("http_proxy=%s", httpProxy),
+			fmt.Sprintf("https_proxy=%s", httpProxy),
+			fmt.Sprintf("HTTP_PROXY=%s", httpProxy),
+			fmt.Sprintf("HTTPS_PROXY=%s", httpProxy),
+		)
+	}
+	if socksPort > 0 {
+		socksProxy := fmt.Sprintf("socks5://127.0.0.1:%d", socksPort)
+		env = append(env,
+			fmt.Sprintf("all_proxy=%s", socksProxy),
+			fmt.Sprintf("ALL_PROXY=%s", socksProxy),
+		)
+	} else if httpPort > 0 {
+		httpProxy := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
+		env = append(env,
+			fmt.Sprintf("all_proxy=%s", httpProxy),
+			fmt.Sprintf("ALL_PROXY=%s", httpProxy),
+		)
+	}
+	return a.appendNoProxyEnv(env)
+}
+
+func (a *App) execTransparentCommand(cmdName string, cmdArgs []string, cleanup func()) {
+	env := a.buildTransparentWrapperEnv()
+	cmd := exec.Command(cmdName, cmdArgs...)
+	cmd.Env = env
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Stdin = os.Stdin
+
+	err := cmd.Run()
+	if cleanup != nil {
+		cleanup()
+	}
+
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			os.Exit(exitErr.ExitCode())
+		}
+		Fatalf("Command execution failed: %v", err)
+	}
+}
+
 func (a *App) RunWrapper(args []string) {
 	a.resolveLocalPorts()
 	cmdName := args[0]
@@ -397,7 +504,7 @@ func (a *App) RunWrapper(args []string) {
 	// Check early if a background daemon is running (pidFile exists).
 	// Use a fixed path so it matches regardless of whether the daemon was
 	// started with sudo.
-	pidFile := GetPIDFilePath()
+	pidFile := getPIDFilePath()
 	skipPrivileged := false
 	if _, err := os.Stat(pidFile); err == nil {
 		skipPrivileged = true
@@ -457,6 +564,17 @@ func (a *App) RunWrapper(args []string) {
 		return
 	}
 
+	// Fast-path for transparent-proxy wrappers (e.g. 'vproxy agy') when the
+	// background daemon is already running: migrate to cgroup, inject env vars,
+	// and exec directly without starting a redundant ServerManager or setting
+	// SO_MARK DialerControl in an unprivileged process.
+	if shouldUseTransparentWrapperFastPath(skipPrivileged, needsEbpf, needsTransparent) {
+		Debugf("Fast-path: background daemon detected, skipping local ServerManager for transparent wrapper %s", cmdName)
+		a.attachToVProxyCgroup(cmdName, skipPrivileged, needsEbpf)
+		a.execTransparentCommand(cmdName, cmdArgs, nil)
+		return
+	}
+
 	sm, ph := a.setupServices()
 	sm.Start()
 
@@ -512,42 +630,13 @@ func (a *App) RunWrapper(args []string) {
 	// Always attempt cgroup migration on Linux if transparent proxying is REQUESTED for this command
 	// Note: 'agy' requires this migration even if a background server is already handling rules.
 	if needsEbpf && a.Config.EnableEbpf != nil && *a.Config.EnableEbpf && runtime.GOOS == "linux" {
-		if err := cgroup.MoveProcessToVProxyCgroup(os.Getpid()); err != nil {
-			Debugf("Direct cgroup migration failed (%v), trying IPC attach...", err)
-			if ipcErr := ipc.RequestAttachWithRetry(os.Getpid(), 3, 100*time.Millisecond); ipcErr != nil {
-				Debugf("IPC attach failed: %v", ipcErr)
+		a.attachToVProxyCgroup(cmdName, skipPrivileged, needsEbpf)
 
-				// TRIGGER SELF-HEAL: If IPC attach fails, the environment might be tampered.
-				// Request the daemon to repair itself.
-				if skipPrivileged {
-					Infof("Environment seems tampered, requesting daemon to self-heal...")
-					if repairErr := ipc.RequestRepair(); repairErr == nil {
-						// Retry attach once after repair
-						ipcErr = ipc.RequestAttachWithRetry(os.Getpid(), 2, 100*time.Millisecond)
-					}
-				}
-
-				if ipcErr != nil {
-					if !skipPrivileged && needsEbpf {
-						msg := "vproxy process migration failed! Please initialize the environment by running: 'sudo vproxy init'"
-						Fatal(msg)
-					} else {
-						// If we failed to move to cgroup, it's not always fatal if skipPrivileged is true (maybe already there)
-						// but for tests it might be an issue.
-						msg := fmt.Sprintf("WARNING: Failed to move %s to vproxy cgroup via direct write or IPC: %v. Transparent proxying might NOT work.", cmdName, ipcErr)
-						Debugf(msg)
-					}
-				}
-			} else {
-				Debugf("Successfully moved process %d (%s) to vproxy cgroup via IPC", os.Getpid(), cmdName)
-			}
-		} else {
-			Debugf("Successfully moved process %d (%s) to vproxy cgroup via direct write", os.Getpid(), cmdName)
+		// Only privileged processes can set SO_MARK for local bridges.
+		if !skipPrivileged {
+			ebpf.SetEnabled(true)
+			SetDialerControl(ebpf.GetDialerControl())
 		}
-
-		// If we're on Linux, we also need to ensure SO_MARK is set for our own bridges
-		ebpf.SetEnabled(true)
-		SetDialerControl(ebpf.GetDialerControl())
 	}
 
 	if (needsEbpf || skipPrivileged) && (isTUN || (a.Config.EnableEbpf != nil && *a.Config.EnableEbpf)) && runtime.GOOS == "linux" && needsTransparent {
@@ -637,6 +726,15 @@ func (a *App) RunWrapper(args []string) {
 
 	a.printVerboseStatus(ph, sm, ebpfResult != nil, isUpstreamTProxyAlive, best)
 
+	// If background vproxy is running and this tool needs transparent proxying,
+	// we don't need to set environment variables or start bridges because TUN/iptables/eBPF will intercept it.
+	// For tools that use env-vars (needsEbpf=false), we always proceed to set them.
+	if (skipPrivileged || needsTransparent) && needsEbpf {
+		Debugf("Transparent proxying active (skipPrivileged=%v), executing %s directly", skipPrivileged, cmdName)
+		a.execTransparentCommand(cmdName, cmdArgs, cleanup)
+		return
+	}
+
 	env := os.Environ()
 	if IsVerbose() {
 		if err := mitm.EnsureCA(); err == nil {
@@ -648,57 +746,6 @@ func (a *App) RunWrapper(args []string) {
 		} else {
 			Errorf("Failed to initialize dynamic CA: %v", err)
 		}
-	}
-
-	// If background vproxy is running and this tool needs transparent proxying,
-	// we don't need to set environment variables or start bridges because TUN/iptables/eBPF will intercept it.
-	// For tools that use env-vars (needsEbpf=false), we always proceed to set them.
-	if (skipPrivileged || needsTransparent) && needsEbpf {
-		Debugf("Transparent proxying active (skipPrivileged=%v), executing %s directly", skipPrivileged, cmdName)
-
-		// Inject proxy environment variables so downstream child processes running under this tool also inherit proxy support
-		httpPort := a.LocalHTTP
-		socksPort := a.LocalSocks
-		if httpPort > 0 {
-			httpProxy := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
-			env = append(env,
-				fmt.Sprintf("http_proxy=%s", httpProxy),
-				fmt.Sprintf("https_proxy=%s", httpProxy),
-				fmt.Sprintf("HTTP_PROXY=%s", httpProxy),
-				fmt.Sprintf("HTTPS_PROXY=%s", httpProxy),
-			)
-		}
-		if socksPort > 0 {
-			socksProxy := fmt.Sprintf("socks5://127.0.0.1:%d", socksPort)
-			env = append(env,
-				fmt.Sprintf("all_proxy=%s", socksProxy),
-				fmt.Sprintf("ALL_PROXY=%s", socksProxy),
-			)
-		} else if httpPort > 0 {
-			httpProxy := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
-			env = append(env,
-				fmt.Sprintf("all_proxy=%s", httpProxy),
-				fmt.Sprintf("ALL_PROXY=%s", httpProxy),
-			)
-		}
-		env = a.appendNoProxyEnv(env)
-
-		cmd := exec.Command(cmdName, cmdArgs...)
-		cmd.Env = env
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Stdin = os.Stdin
-
-		err := cmd.Run()
-		cleanup()
-
-		if err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				os.Exit(exitErr.ExitCode())
-			}
-			Fatalf("Command execution failed: %v", err)
-		}
-		return
 	}
 
 	var finalHTTPProxy string
