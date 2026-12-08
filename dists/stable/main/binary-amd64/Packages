@@ -1,0 +1,19 @@
+Package: vproxy-gui
+Version: 1.2.3
+Architecture: amd64
+Maintainer: qtopie <qtopie.rw@gmail.com>
+Depends: libgtk-4-1, libwebkitgtk-6.0-4, pkexec | policykit-1
+Filename: pool/main/vproxy-gui_1.2.3_amd64.deb
+Size: 12383814
+MD5sum: 6179a4a154255173d9f41fbbf9e2beac
+SHA1: 1f917d65a9b82bc971544fdb41821388964aaa58
+SHA256: 8608b62cf7ff6f2e66d91ac1437bda67bc3048d540692b07f363e8da1045e200
+Section: net
+Priority: optional
+Homepage: https://github.com/qtopie/vproxy
+Description: Lightweight transparent proxy server, CLI wrapper, and desktop console
+ vproxy is a high-performance, lightweight, multi-platform transparent proxy
+ server and wrapper tool written in Go. It includes the CLI/daemon (vproxy)
+ with Cgroup/eBPF/iptables interception and the Wails v3 desktop console
+ (vproxy-gui).
+
