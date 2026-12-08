@@ -250,7 +250,7 @@ jobs:
           files: |
             all-dist/*
         env:
-          GITHUB_TOKEN: ${{ secrets.CI_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Generate APT Repository
         shell: bash
@@ -264,7 +264,7 @@ jobs:
       - name: Publish APT Repository to gh-pages
         uses: peaceiris/actions-gh-pages@v4
         with:
-          github_token: ${{ secrets.CI_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./apt-site
           publish_branch: gh-pages
           user_name: github-actions[bot]
