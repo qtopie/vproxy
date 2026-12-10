@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,145 +15,120 @@ import (
 	"github.com/qtopie/vproxy/proxy/tproxy"
 )
 
-var (
-	configPath = flag.String("c", "vproxy.json", "path to config file")
-	verbose    = flag.Bool("v", false, "verbose mode")
-	localHTTP  = flag.Int("http", 8118, "local HTTP proxy port")
-	localSocks = flag.Int("socks", 0, "local SOCKS5 proxy port (default: 0, disabled)")
-	localTrans  = flag.Int("trans", 10080, "local transparent proxy port")
-	useTun      = flag.Bool("tun", false, "enable TUN mode (Linux only)")
-	versionFlag = flag.Bool("version", false, "display version information and exit")
-	versionV    = flag.Bool("V", false, "display version information and exit")
-)
-
-func init() {
-	flag.StringVar(configPath, "config", "vproxy.json", "path to config file (alias for -c)")
+func main() {
+	if err := executeCLI(os.Args[1:], defaultCLIDeps(), os.Stdout, os.Stderr); err != nil {
+		os.Exit(1)
+	}
 }
 
-func main() {
-	flag.Parse()
-	if *versionFlag || *versionV {
-		printVersion()
-		return
+func defaultCLIDeps() cliDeps {
+	return cliDeps{
+		version: printVersion,
+		connect: func(host, port, proxyAddr string) error {
+			return runConnect(host, port, proxyAddr, os.Stdin, os.Stdout)
+		},
+		status: func(opts *cliOptions) error {
+			printStatus(opts.configPath, vlink.GetPIDFilePath())
+			return nil
+		},
+		clean: func(opts *cliOptions) error {
+			requireElevatedPrivileges("clean")
+			stopBackgroundServer()
+			vlink.SetVerbose(opts.verbose)
+			tproxy.Cleanup()
+			fmt.Println("vproxy: environment cleaned.")
+			return nil
+		},
+		stop: func(opts *cliOptions) error {
+			stopBackgroundServer()
+			fmt.Println("vproxy: background server stopped.")
+			return nil
+		},
+		initCmd: func(opts *cliOptions) error {
+			if _, err := parseServerHTTPPort(opts.httpAddr); err != nil {
+				return err
+			}
+			requireElevatedPrivileges("init")
+
+			_, resolvedPath, err := vlink.LoadConfig(opts.configPath)
+			if err != nil {
+				vlink.Fatalf("init failed: %v", err)
+			}
+			if absPath, err := filepath.Abs(resolvedPath); err == nil {
+				resolvedPath = absPath
+			}
+
+			if binary, err := os.Executable(); err == nil {
+				performPrivilegedInitSetup(binary)
+			}
+
+			pidFile := vlink.GetPIDFilePath()
+			if err := startBackgroundServer(opts, resolvedPath, pidFile); err != nil {
+				vlink.Fatalf("init failed: %v", err)
+			}
+			return nil
+		},
+		start: func(opts *cliOptions) error {
+			httpPort, err := parseServerHTTPPort(opts.httpAddr)
+			if err != nil {
+				return err
+			}
+			cfg, finalPath, err := vlink.LoadConfig(opts.configPath)
+			if err != nil {
+				vlink.Fatalf("Failed to load config: %v", err)
+			}
+			vproxy := &vlink.App{
+				Config:     cfg,
+				ConfigPath: finalPath,
+				LocalSocks: opts.localSocks,
+				LocalHTTP:  httpPort,
+				LocalTrans: opts.localTrans,
+			}
+			vproxy.RunServer()
+			return nil
+		},
+		wrapper: func(opts *cliOptions, args []string) error {
+			return runWrapperCommand(opts, args)
+		},
 	}
+}
 
-	args := flag.Args()
+func printStatus(configPath, pidFile string) {
+	fmt.Printf("vproxy status:\n")
 
-	pidFile := vlink.GetPIDFilePath()
+	// 1. Check for background daemon via PID file
+	data, err := os.ReadFile(pidFile)
+	if err == nil {
+		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		if pid > 0 && isPIDAlive(pid) {
+			fmt.Printf("  Background Daemon: Running (PID: %d)\n", pid)
 
-	if *verbose {
-		vlink.SetVerbose(true)
-	}
-	if *useTun {
-		os.Setenv("VP_USE_TUN", "1")
-	}
-
-	if len(args) == 0 {
-		printUsage()
-		return
-	}
-
-	command := args[0]
-
-	switch command {
-	case "version":
-		printVersion()
-		return
-
-	case "connect":
-		host, port, proxyAddr, err := parseConnectArgs(args[1:], *localHTTP)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "vproxy connect: %v\n", err)
-			os.Exit(1)
-		}
-		if err := runConnect(host, port, proxyAddr, os.Stdin, os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "vproxy connect: %v\n", err)
-			os.Exit(1)
-		}
-		return
-
-	case "status":
-		fmt.Printf("vproxy status:\n")
-
-		// 1. Check for background daemon via PID file
-		data, err := os.ReadFile(pidFile)
-		if err == nil {
-			pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-			if pid > 0 && isPIDAlive(pid) {
-				fmt.Printf("  Background Daemon: Running (PID: %d)\n", pid)
-
-				// 2. Try to get detailed status via IPC (Linux only; Windows uses Wintun TUN mode without Unix socket IPC)
-				if runtime.GOOS == "windows" {
-					fmt.Printf("  Mode:              Windows TUN (Wintun)\n")
-				} else if resp, err := vlink.RequestStatus(); err == nil {
-					fmt.Printf("  Version:           %s\n", resp.Version)
-					fmt.Printf("  Uptime:            %s\n", resp.Uptime)
-				} else {
-					fmt.Printf("  IPC Detail:        Unavailable (%v)\n", err)
-				}
+			// 2. Try to get detailed status via IPC (Linux only; Windows uses Wintun TUN mode without Unix socket IPC)
+			if runtime.GOOS == "windows" {
+				fmt.Printf("  Mode:              Windows TUN (Wintun)\n")
+			} else if resp, err := vlink.RequestStatus(); err == nil {
+				fmt.Printf("  Version:           %s\n", resp.Version)
+				fmt.Printf("  Uptime:            %s\n", resp.Uptime)
 			} else {
-				fmt.Printf("  Background Daemon: Stale PID file found (PID: %d)\n", pid)
+				fmt.Printf("  IPC Detail:        Unavailable (%v)\n", err)
 			}
 		} else {
-			fmt.Printf("  Background Daemon: Not running\n")
+			fmt.Printf("  Background Daemon: Stale PID file found (PID: %d)\n", pid)
 		}
-
-		fmt.Printf("  Config Path:       %s\n", *configPath)
-		return
-
-	case "clean":
-		requireElevatedPrivileges("clean")
-		stopBackgroundServer()
-		vlink.SetVerbose(*verbose)
-		tproxy.Cleanup()
-		fmt.Println("vproxy: environment cleaned.")
-		return
-
-	case "stop":
-		stopBackgroundServer()
-		fmt.Println("vproxy: background server stopped.")
-		return
-
-	case "init":
-		requireElevatedPrivileges("init")
-
-		// Fail fast: verify configuration exists and is valid before starting daemon
-		_, resolvedPath, err := vlink.LoadConfig(*configPath)
-		if err != nil {
-			vlink.Fatalf("init failed: %v", err)
-		}
-		if absPath, err := filepath.Abs(resolvedPath); err == nil {
-			resolvedPath = absPath
-		}
-
-		binary, err := os.Executable()
-		if err == nil {
-			performPrivilegedInitSetup(binary)
-		}
-
-		if err := startBackgroundServer(resolvedPath, pidFile); err != nil {
-			vlink.Fatalf("init failed: %v", err)
-		}
-		return
-
-	case "start":
-		cfg, finalPath, err := vlink.LoadConfig(*configPath)
-		if err != nil {
-			vlink.Fatalf("Failed to load config: %v", err)
-		}
-		vproxy := &vlink.App{
-			Config:     cfg,
-			ConfigPath: finalPath,
-			LocalSocks: *localSocks,
-			LocalHTTP:  *localHTTP,
-			LocalTrans: *localTrans,
-		}
-		vproxy.RunServer()
-		return
+	} else {
+		fmt.Printf("  Background Daemon: Not running\n")
 	}
 
-	// Not a built-in subcommand, treat as a wrapper: vproxy curl ...
-	isVerbose := (verbose != nil && *verbose) || os.Getenv("VP_VERBOSE") == "1"
+	fmt.Printf("  Config Path:       %s\n", configPath)
+}
+
+func runWrapperCommand(opts *cliOptions, args []string) error {
+	httpPort, err := parseServerHTTPPort(opts.httpAddr)
+	if err != nil {
+		return err
+	}
+
+	isVerbose := opts.verbose || os.Getenv("VP_VERBOSE") == "1"
 	if isVerbose {
 		vlink.SetVerbose(true)
 	}
@@ -176,7 +150,7 @@ func main() {
 		vlink.Debugf("Verbose mode enabled (VP_VERBOSE=1 or -v)")
 	}
 
-	cfg, finalPath, err := vlink.LoadConfig(*configPath)
+	cfg, finalPath, err := vlink.LoadConfig(opts.configPath)
 	if err != nil {
 		vlink.Fatalf("Failed to load config: %v", err)
 	}
@@ -184,9 +158,9 @@ func main() {
 	vproxy := &vlink.App{
 		Config:     cfg,
 		ConfigPath: finalPath,
-		LocalSocks: *localSocks,
-		LocalHTTP:  *localHTTP,
-		LocalTrans: *localTrans,
+		LocalSocks: opts.localSocks,
+		LocalHTTP:  httpPort,
+		LocalTrans: opts.localTrans,
 	}
 	vlink.Debugf("vproxy app initialized with config: %s", finalPath)
 
@@ -199,21 +173,7 @@ func main() {
 
 	// 2. Run the command.
 	vproxy.RunWrapper(args)
-}
-
-func printUsage() {
-	fmt.Println("Usage: vproxy [options] <command> [args...]")
-	fmt.Println("\nCommands:")
-	fmt.Println("  version       Display version information")
-	fmt.Println("  connect       Bridge stdin/stdout over HTTP CONNECT (for SSH ProxyCommand)")
-	fmt.Println("  start         Run vproxy server in foreground (includes Web UI)")
-	fmt.Println("  init          Perform privileged setup and start background daemon")
-	fmt.Println("  stop          Stop the background daemon")
-	fmt.Println("  status        Display current server status")
-	fmt.Println("  clean         Clean up environment and stop daemon (requires elevation)")
-	fmt.Println("  <cmd> [args]  Run an external command through vproxy (e.g., vproxy curl ...)")
-	fmt.Println("\nOptions:")
-	flag.PrintDefaults()
+	return nil
 }
 
 func printVersion() {
@@ -235,7 +195,7 @@ func printVersion() {
 	fmt.Printf("vproxy version %s (%s)\n", info.Version, strings.Join(details, ", "))
 }
 
-func startBackgroundServer(config, pidFile string) error {
+func startBackgroundServer(opts *cliOptions, config, pidFile string) error {
 	// Check if already running
 	if data, err := os.ReadFile(pidFile); err == nil {
 		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
@@ -249,17 +209,20 @@ func startBackgroundServer(config, pidFile string) error {
 
 	binary, _ := os.Executable()
 	bgArgs := []string{"-c", config}
-	if *useTun {
-		bgArgs = append(bgArgs, "-tun")
+	if opts.useTun {
+		bgArgs = append(bgArgs, "--tun")
 	}
-	if *verbose {
+	if opts.verbose {
 		bgArgs = append(bgArgs, "-v")
 	}
-	if *localSocks > 0 {
-		bgArgs = append(bgArgs, "-socks", strconv.Itoa(*localSocks))
+	if opts.localSocks > 0 {
+		bgArgs = append(bgArgs, "--socks", strconv.Itoa(opts.localSocks))
 	}
-	if *localHTTP != 8118 {
-		bgArgs = append(bgArgs, "-http", strconv.Itoa(*localHTTP))
+	if opts.httpAddr != "" && opts.httpAddr != "8118" {
+		bgArgs = append(bgArgs, "--http", opts.httpAddr)
+	}
+	if opts.localTrans != 10080 {
+		bgArgs = append(bgArgs, "--trans", strconv.Itoa(opts.localTrans))
 	}
 	bgArgs = append(bgArgs, "start")
 	readyFile := filepath.Join(os.TempDir(), fmt.Sprintf("vproxy-ready-%d", time.Now().UnixNano()))

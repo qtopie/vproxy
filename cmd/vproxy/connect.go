@@ -41,10 +41,10 @@ func parseConnectArgs(args []string, globalHTTP int) (host, port, proxyAddr stri
 	return host, port, proxyAddr, nil
 }
 
-func resolveConnectProxyAddr(subFlag string, globalHTTP int, envAddr string) string {
-	raw := strings.TrimSpace(subFlag)
-	if raw == "" && globalHTTP > 0 && globalHTTP != 8118 {
-		raw = strconv.Itoa(globalHTTP)
+func resolveConnectProxyAddrFromFlag(flagVal string, changed bool, envAddr string) string {
+	var raw string
+	if changed {
+		raw = strings.TrimSpace(flagVal)
 	}
 	if raw == "" {
 		raw = strings.TrimSpace(envAddr)
@@ -56,6 +56,14 @@ func resolveConnectProxyAddr(subFlag string, globalHTTP int, envAddr string) str
 		return net.JoinHostPort("127.0.0.1", raw)
 	}
 	return raw
+}
+
+func resolveConnectProxyAddr(subFlag string, globalHTTP int, envAddr string) string {
+	raw := strings.TrimSpace(subFlag)
+	if raw == "" && globalHTTP > 0 && globalHTTP != 8118 {
+		raw = strconv.Itoa(globalHTTP)
+	}
+	return resolveConnectProxyAddrFromFlag(raw, raw != "", envAddr)
 }
 
 func parseHTTPProxyTarget(proxyAddr string) (dialAddr string, authHeader string, err error) {
