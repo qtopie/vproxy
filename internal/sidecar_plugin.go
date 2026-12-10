@@ -125,14 +125,9 @@ func (p *VProxyPlugin) Provision(ctx pluginsdk.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.cfg = PluginConfig{
-		HTTPPort: 8118,
-	}
+	p.cfg = PluginConfig{}
 	if err := ctx.LoadConfig(&p.cfg); err != nil {
 		return err
-	}
-	if p.cfg.HTTPPort == 0 {
-		p.cfg.HTTPPort = 8118
 	}
 	if p.cfg.TransPort == 0 {
 		p.cfg.TransPort = 10080
@@ -255,6 +250,18 @@ func (p *VProxyPlugin) Start() error {
 	}
 
 	advHost := resolveAdvertiseHost(p.cfg.AdvertiseHost)
+	var selfPorts []int
+	if ph.SocksPort > 0 {
+		selfPorts = append(selfPorts, ph.SocksPort)
+	}
+	if ph.HttpPort > 0 {
+		selfPorts = append(selfPorts, ph.HttpPort)
+	}
+	if ph.TransPort > 0 {
+		selfPorts = append(selfPorts, ph.TransPort)
+	}
+	sm.SetSelfPorts(selfPorts)
+
 	p.app = app
 	p.sm = sm
 	p.ph = ph

@@ -372,3 +372,89 @@ func TestVProxyPlugin_TransparentModeStartsListenerAndIPC(t *testing.T) {
 		_ = conn.Close()
 	}
 }
+
+// [SPEC-VPROXY-SIDECAR-007] 默认分配并注册高位端口，避免与系统级 8118 冲突
+func TestVProxyPlugin_SPEC_VPROXY_SIDECAR_007_DefaultHighPortRegistration(t *testing.T) {
+	mockStar := starclient.NewMockClient()
+	p := NewVProxyPlugin(mockStar)
+
+	// Omit HTTPPort (defaults to 0 -> OS-allocated ephemeral high port).
+	cfgBytes, _ := json.Marshal(PluginConfig{
+		NodeID: "highport-node",
+		Rules:  []string{"FINAL,DIRECT"},
+	})
+	if err := p.Provision(p.ProvisionContext(cfgBytes)); err != nil {
+		t.Fatalf("Provision failed: %v", err)
+	}
+	if p.cfg.HTTPPort != 0 {
+		t.Fatalf("expected default HTTPPort=0 for ephemeral high port allocation, got %d", p.cfg.HTTPPort)
+	}
+
+	if err := p.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = p.Stop() }()
+
+	if p.ph.HttpPort <= 1024 || p.ph.HttpPort == 8118 {
+		t.Fatalf("expected allocated high port > 1024 and != 8118, got %d", p.ph.HttpPort)
+	}
+
+	epRaw, err := p.Invoke(context.Background(), "get_endpoints", nil)
+	if err != nil {
+		t.Fatalf("get_endpoints failed: %v", err)
+	}
+	var ep EndpointsResponse
+	if err := json.Unmarshal(epRaw, &ep); err != nil {
+		t.Fatalf("unmarshal get_endpoints: %v", err)
+	}
+	if !strings.HasPrefix(ep.HTTP, "http://127.0.0.1:") || strings.HasSuffix(ep.HTTP, ":8118") {
+		t.Fatalf("expected registered high-port HTTP endpoint, got %q", ep.HTTP)
+	}
+
+	rawStored, _, err := mockStar.Store().Get(context.Background(), endpointStoreKey("highport-node"))
+	if err != nil || len(rawStored) == 0 {
+		t.Fatalf("expected store record for highport-node (len=%d, err=%v)", len(rawStored), err)
+	}
+	var stored ProxyEndpointRecord
+	if err := json.Unmarshal(rawStored, &stored); err != nil {
+		t.Fatalf("unmarshal stored record: %v", err)
+	}
+	if stored.HTTPProxy != ep.HTTP || stored.Status != "active" {
+		t.Errorf("unexpected stored record: %+v (want HTTPProxy=%q)", stored, ep.HTTP)
+	}
+}
+
+// TestVProxyPlugin_FallbackHighPortWhenConfiguredPortBusy verifies fallback to an ephemeral
+// high port when an explicitly configured port is already occupied.
+func TestVProxyPlugin_FallbackHighPortWhenConfiguredPortBusy(t *testing.T) {
+	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind occupied listener: %v", err)
+	}
+	defer func() { _ = occupiedLn.Close() }()
+	busyPort := occupiedLn.Addr().(*net.TCPAddr).Port
+
+	mockStar := starclient.NewMockClient()
+	p := NewVProxyPlugin(mockStar)
+	cfgBytes, _ := json.Marshal(PluginConfig{
+		NodeID:   "busyport-node",
+		HTTPPort: busyPort,
+		Rules:    []string{"FINAL,DIRECT"},
+	})
+	if err := p.Provision(p.ProvisionContext(cfgBytes)); err != nil {
+		t.Fatalf("Provision failed: %v", err)
+	}
+	if err := p.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = p.Stop() }()
+
+	if p.ph.HttpPort == busyPort || p.ph.HttpPort <= 1024 {
+		t.Fatalf("expected fallback high port != %d and > 1024, got %d", busyPort, p.ph.HttpPort)
+	}
+
+	rawStored, _, err := mockStar.Store().Get(context.Background(), endpointStoreKey("busyport-node"))
+	if err != nil || len(rawStored) == 0 {
+		t.Fatalf("expected store record for busyport-node (len=%d, err=%v)", len(rawStored), err)
+	}
+}

@@ -14,7 +14,7 @@
 
 插件生命周期与集群注册行为：
 - `Provision`：加载插件配置（`config_path`、`http_port`、`socks_port`、`advertise_host`、`upstreams`、`rules`），注册 `Invoke` 控制面动作（`get_status`、`get_endpoints`）。
-- `Start`：启动 `vproxy` 本地代理服务（HTTP 代理默认 `8118`、可选 SOCKS5），解析对外可达的代理地址，通过 `starclient` 向 `cosmos-star` 集群动态注册代理端点并发布上线事件。
+- `Start`：启动 `vproxy` 本地代理服务（HTTP 代理默认使用 `0` 由系统自动分配高位随机端口，避免与系统级 `vproxy.service` 的 `8118` 冲突；可选 SOCKS5），解析对外可达的代理地址，通过 `starclient` 向 `cosmos-star` 集群动态注册代理端点并发布上线事件。
 - `Stop` / `Destroy`：优雅停止代理服务，并向 `cosmos-star` 集群注销本节点代理端点、发布下线事件。
 
 ## 2. Interface / API Contract
@@ -91,3 +91,8 @@
 - **Given** 注入了 mock 命令执行器
 - **When** 在 Linux 上通过 `Invoke` 调用 `setup_privileges`
 - **Then** 仅调用 `pkexec <binary> --setup`（不执行 `init` 也不启动后台 daemon），并返回 `{ "ok": true, "method": "pkexec" }`
+
+#### Scenario 7: [SPEC-VPROXY-SIDECAR-007] 默认分配并注册高位端口，避免与系统级 8118 冲突
+- **Given** 未显式指定 `http_port`（或 `127.0.0.1:8118` 已被系统级 `vproxy.service` 占用）
+- **When** 调用 `Provision()` 与 `Start()`
+- **Then** 本地 HTTP 代理绑定系统分配的可用高位端口（`> 1024` 且不占用 `8118`），`get_endpoints` 与 `starclient.Store()` 注册该高位端口端点并发布 `cluster.proxy.registered` 事件
