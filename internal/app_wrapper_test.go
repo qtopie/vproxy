@@ -119,3 +119,22 @@ func TestRunWrapper_TransparentFastPathSkipsServerManagerAndDialerControl(t *tes
 		t.Fatalf("expected GetDialerControl() to remain nil in unprivileged transparent fast-path")
 	}
 }
+
+func TestBuildTransparentWrapperEnv_IncludesWrapperMarker(t *testing.T) {
+	app := &App{
+		LocalHTTP:  8118,
+		LocalSocks: 0,
+	}
+	env := app.buildTransparentWrapperEnv()
+	m := envToMap(env)
+
+	wantProxy := "http://vproxy-wrapper:1@127.0.0.1:8118"
+	for _, key := range []string{"http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"} {
+		if m[key] != wantProxy {
+			t.Fatalf("%s = %q, want %q", key, m[key], wantProxy)
+		}
+	}
+	if m["VPROXY_WRAPPER"] != "1" {
+		t.Fatalf("VPROXY_WRAPPER = %q, want %q", m["VPROXY_WRAPPER"], "1")
+	}
+}

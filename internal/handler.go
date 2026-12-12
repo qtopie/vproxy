@@ -572,7 +572,9 @@ func (ph *ProxyHandler) serveTransparent(ln net.Listener) {
 				log.Printf("[Transparent] Failed to get original destination from %s: %v", conn.RemoteAddr(), err)
 				return
 			}
-			ph.forward(conn, target)
+			// In Linux eBPF cgroup mode, only processes launched via `vproxy <cmd>` enter
+			// this listener, so override FINAL,DIRECT -> PROXY while preserving explicit rules.
+			ph.forwardWithOptions(conn, target, ph.ebpfResult != nil)
 		}(conn)
 	}
 }

@@ -15,7 +15,9 @@
   1. 若 `runtime.GOOS == "linux"` 且 `a.Config.EnableEbpf != nil && *a.Config.EnableEbpf`：执行 cgroup 迁移（`cgroup.MoveProcessToVProxyCgroup(os.Getpid())` -> 失败则 `ipc.RequestAttachWithRetry` -> 仍失败则 `ipc.RequestRepair` 后重试）。
   2. **禁止**调用 `a.setupServices()`、`sm.Start()`、`ph.StartTransparent()`、`ebpf.Load()`。
   3. **禁止**在无特权 wrapper 中调用 `ebpf.SetEnabled(true)` 和 `SetDialerControl(ebpf.GetDialerControl())`。
-  4. 按现有规则注入 `SSL_CERT_FILE`/`NODE_EXTRA_CA_CERTS`（仅 `IsVerbose()` 时）及 `http_proxy`/`https_proxy`/`all_proxy`/`NO_PROXY` 后执行子命令。
+  4. 按现有规则注入 `SSL_CERT_FILE`/`NODE_EXTRA_CA_CERTS`（仅 `IsVerbose()` 时）及带 wrapper 凭证的 `http_proxy`/`https_proxy`/`all_proxy`（`http://vproxy-wrapper:1@127.0.0.1:<port>`）、`VPROXY_WRAPPER=1`、`NO_PROXY` 后执行子命令。
+- **eBPF 透明代理 `FINAL,DIRECT` 覆盖**:
+  - 在 Linux eBPF cgroup 模式（`serveTransparent` 且 `ph.ebpfResult != nil`）下，所有被拦截连接均来自 `vproxy <cmd>` 包装进程，因此调用 `forwardWithOptions(conn, target, true)` 将未命中显式规则而落入 `FINAL,DIRECT` 的连接覆盖为 `PROXY`；显式 `DIRECT` / `BLOCK` / `INTERCEPT` 规则以及 TUN / 非 eBPF 全局透明代理行为保持不变。
 - **非 Fast-Path 权限守卫**:
   - 仅在 `!skipPrivileged` 时调用 `ebpf.SetEnabled(true)` 与 `SetDialerControl(ebpf.GetDialerControl())`。
 
@@ -34,3 +36,15 @@
 - **When** `RunWrapper` 执行透明代理模式子命令（如模拟 `agy` 退出 0）
 - **Then** 测试上游服务器收到 **0** 次健康探测请求，全局 `GetDialerControl()` 保持为 `nil`（未设置 `SO_MARK`），且不输出 `All .* upstream servers are unreachable`。
 - **Mapped Test:** `internal/app_wrapper_test.go:TestRunWrapper_TransparentFastPathSkipsServerManagerAndDialerControl`
+
+#### Scenario 3: [SPEC-WRAPPER-003] 透明 Wrapper 环境变量注入携带 Wrapper 认证标记
+- **Given** `App` 配置了 `LocalHTTP > 0`
+- **When** 调用 `buildTransparentWrapperEnv()`
+- **Then** 注入的 `http_proxy`/`https_proxy`/`HTTP_PROXY`/`HTTPS_PROXY` 均包含 `vproxy-wrapper:1@` 凭证且设置 `VPROXY_WRAPPER=1`。
+- **Mapped Test:** `internal/app_wrapper_test.go:TestBuildTransparentWrapperEnv_IncludesWrapperMarker`
+
+#### Scenario 4: [SPEC-WRAPPER-004] eBPF 透明代理对 Wrapper 流量将 `FINAL,DIRECT` 覆盖为 `PROXY`
+- **Given** 路由规则仅包含内网 `DIRECT` 规则与 `FINAL,DIRECT`
+- **When** `resolveForwardAction` 以 eBPF wrapper 模式（`forceProxyOnFinal = true`）匹配外部域名（如 `github.com`）与内网地址（如 `192.168.1.1`）
+- **Then** 外部域名返回 `PROXY`，而显式 `DIRECT` 规则命中的内网地址仍返回 `DIRECT`。
+- **Mapped Test:** `internal/handler_wrapper_test.go:TestResolveForwardAction_WrapperOverridesFinalDirect`

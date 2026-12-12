@@ -425,27 +425,22 @@ func (a *App) buildTransparentWrapperEnv() []string {
 	httpPort := a.LocalHTTP
 	socksPort := a.LocalSocks
 	if httpPort > 0 {
-		httpProxy := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
-		env = append(env,
-			fmt.Sprintf("http_proxy=%s", httpProxy),
-			fmt.Sprintf("https_proxy=%s", httpProxy),
-			fmt.Sprintf("HTTP_PROXY=%s", httpProxy),
-			fmt.Sprintf("HTTPS_PROXY=%s", httpProxy),
-		)
+		httpProxy := fmt.Sprintf("http://vproxy-wrapper:1@127.0.0.1:%d", httpPort)
+		env = setEnv(env, "http_proxy", httpProxy)
+		env = setEnv(env, "https_proxy", httpProxy)
+		env = setEnv(env, "HTTP_PROXY", httpProxy)
+		env = setEnv(env, "HTTPS_PROXY", httpProxy)
 	}
 	if socksPort > 0 {
 		socksProxy := fmt.Sprintf("socks5://127.0.0.1:%d", socksPort)
-		env = append(env,
-			fmt.Sprintf("all_proxy=%s", socksProxy),
-			fmt.Sprintf("ALL_PROXY=%s", socksProxy),
-		)
+		env = setEnv(env, "all_proxy", socksProxy)
+		env = setEnv(env, "ALL_PROXY", socksProxy)
 	} else if httpPort > 0 {
-		httpProxy := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
-		env = append(env,
-			fmt.Sprintf("all_proxy=%s", httpProxy),
-			fmt.Sprintf("ALL_PROXY=%s", httpProxy),
-		)
+		httpProxy := fmt.Sprintf("http://vproxy-wrapper:1@127.0.0.1:%d", httpPort)
+		env = setEnv(env, "all_proxy", httpProxy)
+		env = setEnv(env, "ALL_PROXY", httpProxy)
 	}
+	env = setEnv(env, "VPROXY_WRAPPER", "1")
 	return a.appendNoProxyEnv(env)
 }
 
