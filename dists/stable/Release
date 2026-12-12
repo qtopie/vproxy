@@ -5,19 +5,19 @@ Codename: stable
 Architectures: amd64
 Components: main
 Description: APT repository for vproxy and vproxy-gui
-Date: Tue, 08 Dec 2026 13:07:46 +0000
+Date: Sat, 12 Dec 2026 10:29:13 +0000
 MD5Sum:
- 529e7d8ab412e68008c19b3c9a3c2e0e              197 Release
- 8aa1a26a4e705e22a4d4c6e16e3b81dc              782 main/binary-amd64/Packages
- 5a2828b536f536b8ce592c8905094202              542 main/binary-amd64/Packages.gz
+ d8af793840ee8b6275984fb1a0baf71d              197 Release
+ f00c2ace9f3ec6418e771ba1be11ac18              782 main/binary-amd64/Packages
+ 3773f77f77786309ea6a0e62f444c6cf              538 main/binary-amd64/Packages.gz
 SHA1:
- 28327be5874bfc9ecd3f95b7f32ddbe6c26af22d              197 Release
- 82b59f88ca87a3d30c4fbf4079ce21a75d0834ea              782 main/binary-amd64/Packages
- 8899eab895794a97e93012cbdbde6c05ebe94d17              542 main/binary-amd64/Packages.gz
+ 4b2f1c901939ef7ef8b43ccad8d8d9b27b6d084d              197 Release
+ 2d7578191d6acaad4f5446d7bd656e6b85026e79              782 main/binary-amd64/Packages
+ bc0d5e2f85d52f6b8f647eaf5876bf5292a3f73a              538 main/binary-amd64/Packages.gz
 SHA256:
- 0973d2d799b6c62817b9b2c30e988710bc2f731bc23ff22acac65733c34e9c06              197 Release
- 7ebf2f6339bdbe1eb9075074f5ea3dd9261c9ad0f9d649edc295f0dd3402e01b              782 main/binary-amd64/Packages
- 813bc1f88be09dbaf5bf744099b66ddb883d1112beff4e078844718be8ee9e2a              542 main/binary-amd64/Packages.gz
- 6c1c6b7bffb6ec77a183f6b484980de5b905547ce00dada225f4dcfc2684a75d5d4acd050bf3824a90215790fe7c71555bc62b930e85457773c60188edeecc10              197 Release
- a2372367d780af3f16e17e058f15ba6c57969a36ed41e6d9960d9016302a252ebed0d070a6479c4954cec58f45ece97d2ea87b9f7279ad9ec6804075889d57fb              782 main/binary-amd64/Packages
- 98015485ae2fa9423fa3eddc1bc084c8cb6e206c90c7eff4d8f5fe436f1bbfca3c479125ebe59ca2d8533dc15a8f5e3c6a83749f59cddfd60d24d927223af1a4              542 main/binary-amd64/Packages.gz
+ d1fc02ff6bdb700616a409b2f770490bbe471e389b1729674bb0713d86d42f1b              197 Release
+ c8cab0bf4ac60ade62c5dbc574a4a9245ea61a7bf92b8d543e1deeefd0935ebc              782 main/binary-amd64/Packages
+ c1d510071dcdf9870063da807358349b528e04aef0484b65576c751754ebffc0              538 main/binary-amd64/Packages.gz
+ 556c07bc39ad77af3691f1267f97fca06ce18b22a4b8a7eeb5874fb3ed3e43969c3d30303ecfb78d27e8a9d060a837bc2db8d08ad29507ae9be83656c96bce52              197 Release
+ 796637f09c08d61a62ff14b1ea0013596400c153dbbc7b41ffc2eb79efcd500627c86fdcd8125c3bee0131c695e9df2b76157e43aca54e29189adcac2dbd0197              782 main/binary-amd64/Packages
+ 2423b6cb937ee4f02ba6da4722076129209630f729a8860ff1281b8d38b9fd01d9dcc47b14dbafd9e6d94b5525df9da548ffa29a6bfb4af5e983da01da3323bb              538 main/binary-amd64/Packages.gz
