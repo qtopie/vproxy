@@ -83,6 +83,53 @@ func TestLoadConfig_Validation(t *testing.T) {
 	}
 }
 
+func TestValidateConfigDeep(t *testing.T) {
+	dir := t.TempDir()
+	goodCIDR := filepath.Join(dir, "match.cidr")
+	if err := os.WriteFile(goodCIDR, []byte("# comment\n142.250.0.0/15\n2001:4860::/32 # ipv6\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badCIDR := filepath.Join(dir, "bad.cidr")
+	if err := os.WriteFile(badCIDR, []byte("# comment\n8.8.8.8/32\nnot-a-cidr\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	okCfg := &Config{
+		Dev:           "br-lan",
+		ListenAddr:    ":12345",
+		UpstreamSOCKS: "127.0.0.1:1080",
+		RuleMode:      "allowlist",
+		AllSources:    true,
+		MacWhitelist:  []string{"aa:bb:cc:dd:ee:ff"},
+		IPWhitelist:   []string{"192.168.1.10", "fd00::1"},
+		MatchCIDRFile: goodCIDR,
+	}
+	bypassN, matchN, err := validateConfigDeep(okCfg)
+	if err != nil {
+		t.Fatalf("expected valid config, got error: %v", err)
+	}
+	if bypassN != 0 || matchN != 2 {
+		t.Fatalf("unexpected counts: bypass=%d match=%d", bypassN, matchN)
+	}
+
+	badCases := []struct {
+		name string
+		cfg  Config
+	}{
+		{"bad_mac", Config{Dev: "br-lan", ListenAddr: ":12345", UpstreamSOCKS: "127.0.0.1:1080", MacWhitelist: []string{"bad-mac"}}},
+		{"bad_ip", Config{Dev: "br-lan", ListenAddr: ":12345", UpstreamSOCKS: "127.0.0.1:1080", IPWhitelist: []string{"999.1.1.1"}}},
+		{"bad_cidr_line", Config{Dev: "br-lan", ListenAddr: ":12345", UpstreamSOCKS: "127.0.0.1:1080", MatchCIDRFile: badCIDR}},
+		{"missing_cidr_file", Config{Dev: "br-lan", ListenAddr: ":12345", UpstreamSOCKS: "127.0.0.1:1080", BypassCIDRFile: filepath.Join(dir, "missing.cidr")}},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := validateConfigDeep(&tc.cfg); err == nil {
+				t.Errorf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
 func TestLoadCIDRFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cidrs.txt")

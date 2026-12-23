@@ -103,6 +103,10 @@ volatile const __u32 proxy_mark = 0x1;
 //   1 = bypass    (mark unless dst matches dst_bypass_cidr)
 //   2 = allowlist (mark only if dst matches dst_match_cidr)
 volatile const __u8 rule_mode = 0;
+// Source filtering mode:
+//   0 = whitelist only (default; require src MAC or src IP in whitelist maps)
+//   1 = all sources    (match all clients on the attached interface)
+volatile const __u8 allow_all_sources = 0;
 // Whether UDP packets should be marked for TPROXY (0 = TCP only, 1 = TCP + UDP).
 volatile const __u8 udp_enabled = 1;
 // Verbose logging. Can be overridden from user-space.
@@ -173,22 +177,24 @@ int tc_ingress(struct __sk_buff *skb) {
         }
 
         // 5. MAC/IP 源地址白名单过滤
-        __u64 mac_key = mac_to_u64(eth->h_source);
-        __u8 *exists_mac = bpf_map_lookup_elem(&mac_whitelist, &mac_key);
+        if (!allow_all_sources) {
+            __u64 mac_key = mac_to_u64(eth->h_source);
+            __u8 *exists_mac = bpf_map_lookup_elem(&mac_whitelist, &mac_key);
 
-        __u32 saddr = iph->saddr; // Network Byte Order
-        __u8 *exists_ip = bpf_map_lookup_elem(&ip_whitelist, &saddr);
+            __u32 saddr = iph->saddr; // Network Byte Order
+            __u8 *exists_ip = bpf_map_lookup_elem(&ip_whitelist, &saddr);
 
-        int is_whitelisted = 0;
-        if (exists_mac) is_whitelisted = 1;
-        if (exists_ip) is_whitelisted = 1;
+            int is_whitelisted = 0;
+            if (exists_mac) is_whitelisted = 1;
+            if (exists_ip) is_whitelisted = 1;
 
-        if (verbose_mode) {
-            bpf_printk("[vproxy] tc4: MAC=%llx IP=%x Listed=%d", mac_key, saddr, is_whitelisted);
-        }
+            if (verbose_mode) {
+                bpf_printk("[vproxy] tc4: MAC=%llx IP=%x Listed=%d", mac_key, saddr, is_whitelisted);
+            }
 
-        if (!is_whitelisted) {
-            return TC_ACT_OK;
+            if (!is_whitelisted) {
+                return TC_ACT_OK;
+            }
         }
 
         // 6. 排除特殊保留目的地址：0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/3
@@ -234,23 +240,25 @@ int tc_ingress(struct __sk_buff *skb) {
         }
 
         // 5. MAC/IPv6 源地址白名单过滤
-        __u64 mac_key = mac_to_u64(eth->h_source);
-        __u8 *exists_mac = bpf_map_lookup_elem(&mac_whitelist, &mac_key);
+        if (!allow_all_sources) {
+            __u64 mac_key = mac_to_u64(eth->h_source);
+            __u8 *exists_mac = bpf_map_lookup_elem(&mac_whitelist, &mac_key);
 
-        struct ipv6_addr_key saddr6 = {};
-        __builtin_memcpy(saddr6.addr, &ip6h->saddr, 16);
-        __u8 *exists_ip6 = bpf_map_lookup_elem(&ip6_whitelist, &saddr6);
+            struct ipv6_addr_key saddr6 = {};
+            __builtin_memcpy(saddr6.addr, &ip6h->saddr, 16);
+            __u8 *exists_ip6 = bpf_map_lookup_elem(&ip6_whitelist, &saddr6);
 
-        int is_whitelisted = 0;
-        if (exists_mac) is_whitelisted = 1;
-        if (exists_ip6) is_whitelisted = 1;
+            int is_whitelisted = 0;
+            if (exists_mac) is_whitelisted = 1;
+            if (exists_ip6) is_whitelisted = 1;
 
-        if (verbose_mode) {
-            bpf_printk("[vproxy] tc6: MAC=%llx Listed=%d", mac_key, is_whitelisted);
-        }
+            if (verbose_mode) {
+                bpf_printk("[vproxy] tc6: MAC=%llx Listed=%d", mac_key, is_whitelisted);
+            }
 
-        if (!is_whitelisted) {
-            return TC_ACT_OK;
+            if (!is_whitelisted) {
+                return TC_ACT_OK;
+            }
         }
 
         // 6. 排除 IPv6 保留目的地址：::/128, ::1/128, fe80::/10, ff00::/8

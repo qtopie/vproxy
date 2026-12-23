@@ -27,11 +27,12 @@ const (
 
 // TCConfig configures the TC ingress BPF classifier.
 type TCConfig struct {
-	Dev        string
-	ProxyMark  int
-	RuleMode   uint8
-	UDPEnabled bool
-	Verbose    bool
+	Dev             string
+	ProxyMark       int
+	RuleMode        uint8
+	AllowAllSources bool
+	UDPEnabled      bool
+	Verbose         bool
 }
 
 var (
@@ -89,11 +90,16 @@ func LoadTC(cfg TCConfig) error {
 	if cfg.UDPEnabled {
 		udpVal = 1
 	}
+	allowAllVal := uint8(0)
+	if cfg.AllowAllSources {
+		allowAllVal = 1
+	}
 	if err := spec.RewriteConstants(map[string]interface{}{
-		"proxy_mark":   uint32(cfg.ProxyMark),
-		"rule_mode":    cfg.RuleMode,
-		"udp_enabled":  udpVal,
-		"verbose_mode": verboseVal,
+		"proxy_mark":        uint32(cfg.ProxyMark),
+		"rule_mode":         cfg.RuleMode,
+		"allow_all_sources": allowAllVal,
+		"udp_enabled":       udpVal,
+		"verbose_mode":      verboseVal,
 	}); err != nil {
 		return fmt.Errorf("rewriting constants: %w", err)
 	}

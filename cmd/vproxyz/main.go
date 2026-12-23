@@ -42,6 +42,7 @@ type Config struct {
 	ProxyMark      int      `json:"proxy_mark"`
 	BypassMark     int      `json:"bypass_mark"`
 	RuleMode       string   `json:"rule_mode"` // "all" | "bypass" | "allowlist"
+	AllSources     bool     `json:"all_sources"`
 	MacWhitelist   []string `json:"mac_whitelist"`
 	IPWhitelist    []string `json:"ip_whitelist"`
 	BypassCIDRFile string   `json:"bypass_cidr_file"`
@@ -614,13 +615,82 @@ func dialTransparentUDP(src *net.UDPAddr, bypassMark int) (*net.UDPConn, error) 
 	return pc.(*net.UDPConn), nil
 }
 
+func validateCIDRFile(path string) (int, error) {
+	if strings.TrimSpace(path) == "" {
+		return 0, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	count := 0
+	lineNo := 0
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		lineNo++
+		line := sc.Text()
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(line); err != nil {
+			return count, fmt.Errorf("%s:%d: invalid CIDR %q: %w", path, lineNo, line, err)
+		}
+		count++
+	}
+	if err := sc.Err(); err != nil {
+		return count, err
+	}
+	return count, nil
+}
+
+func validateConfigDeep(cfg *Config) (bypassCount, matchCount int, err error) {
+	if err := cfg.validate(); err != nil {
+		return 0, 0, err
+	}
+	for _, mac := range cfg.MacWhitelist {
+		parsed, err := net.ParseMAC(mac)
+		if err != nil || len(parsed) != 6 {
+			return 0, 0, fmt.Errorf("invalid mac_whitelist entry %q", mac)
+		}
+	}
+	for _, ipStr := range cfg.IPWhitelist {
+		if net.ParseIP(ipStr) == nil {
+			return 0, 0, fmt.Errorf("invalid ip_whitelist entry %q", ipStr)
+		}
+	}
+	if bypassCount, err = validateCIDRFile(cfg.BypassCIDRFile); err != nil {
+		return 0, 0, fmt.Errorf("bypass_cidr_file: %w", err)
+	}
+	if matchCount, err = validateCIDRFile(cfg.MatchCIDRFile); err != nil {
+		return 0, 0, fmt.Errorf("match_cidr_file: %w", err)
+	}
+	return bypassCount, matchCount, nil
+}
+
 func main() {
 	cfgPath := flag.String("c", "/opt/vproxyz/config.json", "path to config JSON")
+	validateOnly := flag.Bool("validate", false, "validate config and CIDR files without starting")
 	flag.Parse()
 
 	cfg, err := loadConfig(*cfgPath)
 	if err != nil {
 		log.Fatalf("vproxyz: load config: %v", err)
+	}
+	if *validateOnly {
+		bypassN, matchN, err := validateConfigDeep(cfg)
+		if err != nil {
+			log.Fatalf("vproxyz: validate failed: %v", err)
+		}
+		log.Printf("vproxyz: config OK (dev=%s listen=%s upstream=%s rule_mode=%s all_sources=%v udp=%v bypass_cidrs=%d match_cidrs=%d macs=%d ips=%d)",
+			cfg.Dev, cfg.ListenAddr, cfg.UpstreamSOCKS, cfg.RuleMode, cfg.AllSources, cfg.UDPEnabled,
+			bypassN, matchN, len(cfg.MacWhitelist), len(cfg.IPWhitelist))
+		return
 	}
 	mode, err := parseRuleMode(cfg.RuleMode)
 	if err != nil {
@@ -654,11 +724,12 @@ func main() {
 
 	// 2. Load TC eBPF program & maps (unattached), populate CIDR rules first, then source whitelists.
 	if err := ebpf.LoadTC(ebpf.TCConfig{
-		Dev:        cfg.Dev,
-		ProxyMark:  cfg.ProxyMark,
-		RuleMode:   mode,
-		UDPEnabled: cfg.UDPEnabled,
-		Verbose:    cfg.Verbose,
+		Dev:             cfg.Dev,
+		ProxyMark:       cfg.ProxyMark,
+		RuleMode:        mode,
+		AllowAllSources: cfg.AllSources,
+		UDPEnabled:      cfg.UDPEnabled,
+		Verbose:         cfg.Verbose,
 	}); err != nil {
 		log.Fatalf("vproxyz: load tc: %v", err)
 	}
@@ -705,8 +776,8 @@ func main() {
 		log.Fatalf("vproxyz: attach tc on %s: %v", cfg.Dev, err)
 	}
 
-	log.Printf("vproxyz started: dev=%s listen=%s upstream=%s mark=0x%x rule_mode=%s udp=%v",
-		cfg.Dev, cfg.ListenAddr, cfg.UpstreamSOCKS, cfg.ProxyMark, cfg.RuleMode, cfg.UDPEnabled)
+	log.Printf("vproxyz started: dev=%s listen=%s upstream=%s mark=0x%x rule_mode=%s all_sources=%v udp=%v",
+		cfg.Dev, cfg.ListenAddr, cfg.UpstreamSOCKS, cfg.ProxyMark, cfg.RuleMode, cfg.AllSources, cfg.UDPEnabled)
 
 	go func() {
 		<-ctx.Done()
