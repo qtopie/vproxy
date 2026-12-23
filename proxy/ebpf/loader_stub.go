@@ -10,6 +10,9 @@ import (
 	ciliumebpf "github.com/cilium/ebpf"
 )
 
+// ProcessMetadataRecorder is unused on non-Linux platforms.
+var ProcessMetadataRecorder func(port int, pid int, name string)
+
 // LoadResult is an empty stub on non-Linux platforms.
 type LoadResult struct {
 	TCPOrigDst    *ciliumebpf.Map

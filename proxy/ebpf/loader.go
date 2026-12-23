@@ -14,11 +14,14 @@ import (
 	ciliumebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
-	"github.com/qtopie/vproxy/proxy/tproxy"
 	"golang.org/x/sys/unix"
 )
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel -tags "linux,!android" -output-dir . bpf bpf/redirect.c
+
+// ProcessMetadataRecorder optionally records client port -> process metadata.
+// Registered by higher-level packages (e.g., internal) to avoid coupling proxy/ebpf to proxy/tproxy.
+var ProcessMetadataRecorder func(port int, pid int, name string)
 
 // LoadResult holds loaded BPF objects and cgroup attachment links.
 // Call Unload() when done to release all kernel resources.
@@ -322,8 +325,8 @@ func LookupTCPOrigDst(m *ciliumebpf.Map, conn net.Conn) (*net.TCPAddr, error) {
 			key.ClientPort, key.ProxyPort, err)
 	}
 
-	if dst.Pid > 0 {
-		tproxy.RecordProcessMetadata(int(key.ClientPort), int(dst.Pid), dst.ProcessName())
+	if dst.Pid > 0 && ProcessMetadataRecorder != nil {
+		ProcessMetadataRecorder(int(key.ClientPort), int(dst.Pid), dst.ProcessName())
 	}
 
 	return dst.ToTCPAddr(), nil
@@ -350,8 +353,8 @@ func LookupUDPOrigDst(m *ciliumebpf.Map, srcAddr *net.UDPAddr) (*net.UDPAddr, er
 			key.SrcPort, family, err)
 	}
 
-	if dst.Pid > 0 {
-		tproxy.RecordProcessMetadata(int(key.SrcPort), int(dst.Pid), dst.ProcessName())
+	if dst.Pid > 0 && ProcessMetadataRecorder != nil {
+		ProcessMetadataRecorder(int(key.SrcPort), int(dst.Pid), dst.ProcessName())
 	}
 
 	return dst.ToUDPAddr(), nil

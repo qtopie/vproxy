@@ -1,0 +1,742 @@
+//go:build linux && !android
+
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/qtopie/vproxy/proxy/ebpf"
+	"github.com/qtopie/vproxy/socks"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	defaultDialTimeout        = 10 * time.Second
+	defaultUDPSessionIdleTTL  = 60 * time.Second
+	defaultMaxUDPSessions     = 256
+	defaultShutdownGraceDelay = 2 * time.Second
+)
+
+// Config holds all runtime settings loaded from an external JSON file.
+// No routing lists, regions, or policy rules are hardcoded in this binary.
+type Config struct {
+	Dev            string   `json:"dev"`
+	ListenAddr     string   `json:"listen_addr"`
+	UpstreamSOCKS  string   `json:"upstream_socks"`
+	ProxyMark      int      `json:"proxy_mark"`
+	BypassMark     int      `json:"bypass_mark"`
+	RuleMode       string   `json:"rule_mode"` // "all" | "bypass" | "allowlist"
+	MacWhitelist   []string `json:"mac_whitelist"`
+	IPWhitelist    []string `json:"ip_whitelist"`
+	BypassCIDRFile string   `json:"bypass_cidr_file"`
+	MatchCIDRFile  string   `json:"match_cidr_file"`
+	UDPEnabled     bool     `json:"udp_enabled"`
+	Verbose        bool     `json:"verbose"`
+}
+
+func loadConfig(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &Config{
+		Dev:        "br-lan",
+		ListenAddr: ":12345",
+		ProxyMark:  0x1,
+		BypassMark: 0xff,
+		RuleMode:   "all",
+	}
+	if err := json.Unmarshal(b, cfg); err != nil {
+		return nil, err
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func (c *Config) validate() error {
+	if strings.TrimSpace(c.Dev) == "" {
+		return fmt.Errorf("dev must not be empty")
+	}
+	if strings.TrimSpace(c.ListenAddr) == "" {
+		return fmt.Errorf("listen_addr must not be empty")
+	}
+	if strings.TrimSpace(c.UpstreamSOCKS) == "" {
+		return fmt.Errorf("upstream_socks must not be empty")
+	}
+	if _, _, err := net.SplitHostPort(c.UpstreamSOCKS); err != nil {
+		return fmt.Errorf("invalid upstream_socks %q: %w", c.UpstreamSOCKS, err)
+	}
+	if _, err := parseRuleMode(c.RuleMode); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseRuleMode(mode string) (uint8, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "all":
+		return ebpf.RuleModeAll, nil
+	case "bypass":
+		return ebpf.RuleModeBypass, nil
+	case "allowlist":
+		return ebpf.RuleModeAllowlist, nil
+	default:
+		return 0, fmt.Errorf("unknown rule_mode %q (expected all|bypass|allowlist)", mode)
+	}
+}
+
+func loadCIDRFile(path string, addFn func(string) error) (int, error) {
+	if path == "" {
+		return 0, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	count := 0
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if err := addFn(line); err != nil {
+			if errors.Is(err, unix.E2BIG) || errors.Is(err, syscall.E2BIG) {
+				return count, fmt.Errorf("cidr map full at entry %d (%q) in %s: %w", count+1, line, path, err)
+			}
+			log.Printf("vproxyz: skip cidr %q in %s: %v", line, path, err)
+			continue
+		}
+		count++
+	}
+	return count, sc.Err()
+}
+
+func markControl(bypassMark int) func(network, address string, c syscall.RawConn) error {
+	return func(_, _ string, c syscall.RawConn) error {
+		var sockErr error
+		if err := c.Control(func(fd uintptr) {
+			sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, bypassMark)
+		}); err != nil {
+			return err
+		}
+		return sockErr
+	}
+}
+
+func listenTransparentTCP(ctx context.Context, addr string) (net.Listener, error) {
+	lc := net.ListenConfig{
+		Control: func(network, _ string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+					sockErr = err
+					return
+				}
+				if network == "tcp6" {
+					if err := unix.SetsockoptInt(int(fd), unix.SOL_IPV6, unix.IPV6_TRANSPARENT, 1); err != nil {
+						sockErr = err
+						return
+					}
+					// Best-effort IPv4 transparent on dual-stack [::] socket.
+					_ = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1)
+					return
+				}
+				sockErr = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1)
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	ln, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		// Fallback to IPv4-only if IPv6 is disabled in the kernel.
+		return lc.Listen(ctx, "tcp4", addr)
+	}
+	return ln, nil
+}
+
+func listenTransparentUDP(addr string) (*net.UDPConn, error) {
+	lc := net.ListenConfig{
+		Control: func(network, _ string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+					sockErr = err
+					return
+				}
+				if network == "udp6" {
+					if err := unix.SetsockoptInt(int(fd), unix.SOL_IPV6, unix.IPV6_TRANSPARENT, 1); err != nil {
+						sockErr = err
+						return
+					}
+					if err := unix.SetsockoptInt(int(fd), unix.SOL_IPV6, unix.IPV6_RECVORIGDSTADDR, 1); err != nil {
+						sockErr = err
+						return
+					}
+					// Best-effort IPv4 transparent + origdst on dual-stack [::] socket.
+					_ = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1)
+					_ = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_RECVORIGDSTADDR, 1)
+					return
+				}
+				if err := unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1); err != nil {
+					sockErr = err
+					return
+				}
+				sockErr = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_RECVORIGDSTADDR, 1)
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	pc, err := lc.ListenPacket(context.Background(), "udp", addr)
+	if err != nil {
+		pc, err = lc.ListenPacket(context.Background(), "udp4", addr)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return pc.(*net.UDPConn), nil
+}
+
+func normalizeUDPAddr(a *net.UDPAddr) *net.UDPAddr {
+	if a == nil {
+		return nil
+	}
+	if v4 := a.IP.To4(); v4 != nil {
+		return &net.UDPAddr{IP: v4, Port: a.Port}
+	}
+	if v6 := a.IP.To16(); v6 != nil {
+		ip := make(net.IP, net.IPv6len)
+		copy(ip, v6)
+		return &net.UDPAddr{IP: ip, Port: a.Port, Zone: a.Zone}
+	}
+	return a
+}
+
+func normalizeHostPort(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			return net.JoinHostPort(v4.String(), port)
+		}
+		return net.JoinHostPort(ip.String(), port)
+	}
+	return addr
+}
+
+// parseOrigDst extracts the original IPv4 or IPv6 destination address from
+// IP_RECVORIGDSTADDR / IPV6_RECVORIGDSTADDR control messages without unsafe pointer casts.
+//
+// Linux struct sockaddr_in:  family[0:2], port[2:4] BE, addr[4:8]
+// Linux struct sockaddr_in6: family[0:2], port[2:4] BE, flowinfo[4:8], addr[8:24], scope_id[24:28]
+func parseOrigDst(oob []byte) (*net.UDPAddr, error) {
+	msgs, err := syscall.ParseSocketControlMessage(oob)
+	if err != nil {
+		return nil, err
+	}
+	for _, msg := range msgs {
+		if msg.Header.Level == syscall.SOL_IP && msg.Header.Type == unix.IP_RECVORIGDSTADDR {
+			if len(msg.Data) < 8 {
+				return nil, fmt.Errorf("truncated IP_RECVORIGDSTADDR control message: %d bytes", len(msg.Data))
+			}
+			port := int(binary.BigEndian.Uint16(msg.Data[2:4]))
+			ip := net.IPv4(msg.Data[4], msg.Data[5], msg.Data[6], msg.Data[7])
+			return &net.UDPAddr{IP: ip, Port: port}, nil
+		}
+		if msg.Header.Level == syscall.SOL_IPV6 && msg.Header.Type == unix.IPV6_RECVORIGDSTADDR {
+			if len(msg.Data) < 24 {
+				return nil, fmt.Errorf("truncated IPV6_RECVORIGDSTADDR control message: %d bytes", len(msg.Data))
+			}
+			port := int(binary.BigEndian.Uint16(msg.Data[2:4]))
+			ip := make(net.IP, net.IPv6len)
+			copy(ip, msg.Data[8:24])
+			return normalizeUDPAddr(&net.UDPAddr{IP: ip, Port: port}), nil
+		}
+	}
+	return nil, fmt.Errorf("missing IP_RECVORIGDSTADDR/IPV6_RECVORIGDSTADDR control message")
+}
+
+func collectLocalIPs() map[string]struct{} {
+	ips := map[string]struct{}{
+		"127.0.0.1": {},
+		"::1":       {},
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ips
+	}
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil {
+			if v4 := ipNet.IP.To4(); v4 != nil {
+				ips[v4.String()] = struct{}{}
+			} else {
+				ips[ipNet.IP.String()] = struct{}{}
+			}
+		}
+	}
+	return ips
+}
+
+func isSelfProxyTarget(targetAddr string, listenPort int, localIPs map[string]struct{}) bool {
+	if listenPort <= 0 {
+		return false
+	}
+	host, portStr, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port != listenPort {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return true
+	}
+	_, isLocal := localIPs[ip.String()]
+	return isLocal
+}
+
+func closeWrite(conn net.Conn) {
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		return
+	}
+	_ = conn.Close()
+}
+
+func relayBiDir(left, right net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(right, left)
+		closeWrite(right)
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(left, right)
+		closeWrite(left)
+	}()
+	wg.Wait()
+}
+
+func handleTCP(ctx context.Context, client net.Conn, upstream *socks.Socks5Proxy, dialControl func(network, address string, c syscall.RawConn) error, listenPort int, localIPs map[string]struct{}, verbose bool) {
+	defer client.Close()
+	origDst := normalizeHostPort(client.LocalAddr().String())
+	if isSelfProxyTarget(origDst, listenPort, localIPs) {
+		if verbose {
+			log.Printf("vproxyz: drop self-loop tcp %s -> %s", client.RemoteAddr(), origDst)
+		}
+		return
+	}
+
+	target, err := upstream.DialTCP(ctx, origDst, defaultDialTimeout, dialControl)
+	if err != nil {
+		if verbose {
+			log.Printf("vproxyz: tcp dial %s via %s failed: %v", origDst, upstream.Addr, err)
+		}
+		return
+	}
+	defer target.Close()
+
+	relayBiDir(client, target)
+}
+
+type udpReplyFunc func(src *net.UDPAddr, clientAddr *net.UDPAddr, payload []byte) error
+
+type udpSession struct {
+	assoc      *socks.UDPAssociate
+	clientAddr *net.UDPAddr
+}
+
+// udpNAT maintains per-client SOCKS5 UDP ASSOCIATE sessions with a session cap and idle timeout.
+type udpNAT struct {
+	upstream    *socks.Socks5Proxy
+	dialControl func(network, address string, c syscall.RawConn) error
+	replyFn     udpReplyFunc
+	idleTTL     time.Duration
+	maxSessions int
+	listenPort  int
+	localIPs    map[string]struct{}
+	verbose     bool
+
+	mu       sync.Mutex
+	sessions map[string]*udpSession
+}
+
+func newUDPNAT(upstream *socks.Socks5Proxy, dialControl func(network, address string, c syscall.RawConn) error, bypassMark, listenPort int, localIPs map[string]struct{}, verbose bool) *udpNAT {
+	return &udpNAT{
+		upstream:    upstream,
+		dialControl: dialControl,
+		replyFn: func(src, clientAddr *net.UDPAddr, payload []byte) error {
+			return sendTransparentUDPReply(src, clientAddr, payload, bypassMark)
+		},
+		idleTTL:     defaultUDPSessionIdleTTL,
+		maxSessions: defaultMaxUDPSessions,
+		listenPort:  listenPort,
+		localIPs:    localIPs,
+		verbose:     verbose,
+		sessions:    make(map[string]*udpSession),
+	}
+}
+
+func (n *udpNAT) closeAll() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for k, s := range n.sessions {
+		_ = s.assoc.Close()
+		delete(n.sessions, k)
+	}
+}
+
+func (n *udpNAT) removeSession(key string, target *udpSession) {
+	n.mu.Lock()
+	if cur, ok := n.sessions[key]; ok && cur == target {
+		delete(n.sessions, key)
+	}
+	n.mu.Unlock()
+	_ = target.assoc.Close()
+}
+
+func (n *udpNAT) getOrCreate(ctx context.Context, clientAddr *net.UDPAddr) (*udpSession, error) {
+	key := clientAddr.String()
+
+	n.mu.Lock()
+	if s, ok := n.sessions[key]; ok {
+		n.mu.Unlock()
+		return s, nil
+	}
+	if len(n.sessions) >= n.maxSessions {
+		n.mu.Unlock()
+		return nil, fmt.Errorf("udp session limit reached (%d)", n.maxSessions)
+	}
+	n.mu.Unlock()
+
+	assoc, err := n.upstream.DialUDPAssociate(ctx, defaultDialTimeout, n.dialControl)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &udpSession{
+		assoc:      assoc,
+		clientAddr: clientAddr,
+	}
+
+	n.mu.Lock()
+	if existing, ok := n.sessions[key]; ok {
+		n.mu.Unlock()
+		_ = assoc.Close()
+		return existing, nil
+	}
+	if len(n.sessions) >= n.maxSessions {
+		n.mu.Unlock()
+		_ = assoc.Close()
+		return nil, fmt.Errorf("udp session limit reached (%d)", n.maxSessions)
+	}
+	n.sessions[key] = s
+	n.mu.Unlock()
+
+	go n.readLoop(ctx, key, s)
+	return s, nil
+}
+
+func (n *udpNAT) readLoop(ctx context.Context, key string, s *udpSession) {
+	defer n.removeSession(key, s)
+
+	buf := make([]byte, 64*1024)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		_ = s.assoc.SetReadDeadline(time.Now().Add(n.idleTTL))
+		rn, srcSocksAddr, err := s.assoc.RecvFrom(buf)
+		if err != nil {
+			if n.verbose && ctx.Err() == nil {
+				var ne net.Error
+				if !errors.As(err, &ne) || !ne.Timeout() {
+					log.Printf("vproxyz: udp recv for %s ended: %v", key, err)
+				}
+			}
+			return
+		}
+		srcAddr, err := net.ResolveUDPAddr("udp", srcSocksAddr.String())
+		if err != nil || srcAddr.IP == nil {
+			continue
+		}
+		srcAddr = normalizeUDPAddr(srcAddr)
+		if err := n.replyFn(srcAddr, s.clientAddr, buf[:rn]); err != nil && n.verbose {
+			log.Printf("vproxyz: udp reply %s -> %s failed: %v", srcAddr, s.clientAddr, err)
+		}
+	}
+}
+
+func (n *udpNAT) handlePacket(ctx context.Context, clientAddr, origDst *net.UDPAddr, payload []byte) {
+	if isSelfProxyTarget(origDst.String(), n.listenPort, n.localIPs) {
+		if n.verbose {
+			log.Printf("vproxyz: drop self-loop udp %s -> %s", clientAddr, origDst)
+		}
+		return
+	}
+	dstAddr := socks.ParseAddr(origDst.String())
+	if dstAddr == nil {
+		return
+	}
+	sess, err := n.getOrCreate(ctx, clientAddr)
+	if err != nil {
+		if n.verbose {
+			log.Printf("vproxyz: udp associate for %s failed: %v", clientAddr, err)
+		}
+		return
+	}
+	_ = sess.assoc.SetReadDeadline(time.Now().Add(n.idleTTL))
+	if err := sess.assoc.SendTo(dstAddr, payload); err != nil {
+		if n.verbose {
+			log.Printf("vproxyz: udp send %s -> %s failed: %v", clientAddr, origDst, err)
+		}
+		n.removeSession(clientAddr.String(), sess)
+	}
+}
+
+func runUDP(ctx context.Context, conn *net.UDPConn, nat *udpNAT) {
+	buf := make([]byte, 64*1024)
+	oob := make([]byte, 1024)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		n, oobn, _, clientAddr, err := conn.ReadMsgUDP(buf, oob)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				continue
+			}
+		}
+		origDst, err := parseOrigDst(oob[:oobn])
+		if err != nil {
+			continue
+		}
+		payload := make([]byte, n)
+		copy(payload, buf[:n])
+		nat.handlePacket(ctx, normalizeUDPAddr(clientAddr), origDst, payload)
+	}
+}
+
+func sendTransparentUDPReply(src, clientAddr *net.UDPAddr, payload []byte, bypassMark int) error {
+	replyBack, err := dialTransparentUDP(src, bypassMark)
+	if err != nil {
+		return err
+	}
+	defer replyBack.Close()
+	_, err = replyBack.WriteToUDP(payload, clientAddr)
+	return err
+}
+
+func dialTransparentUDP(src *net.UDPAddr, bypassMark int) (*net.UDPConn, error) {
+	src = normalizeUDPAddr(src)
+	isV4 := src.IP.To4() != nil
+	network := "udp6"
+	if isV4 {
+		network = "udp4"
+	}
+	lc := net.ListenConfig{
+		Control: func(_, _ string, c syscall.RawConn) error {
+			var sockErr error
+			if err := c.Control(func(fd uintptr) {
+				if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+					sockErr = err
+					return
+				}
+				if isV4 {
+					if err := unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1); err != nil {
+						sockErr = err
+						return
+					}
+				} else {
+					if err := unix.SetsockoptInt(int(fd), unix.SOL_IPV6, unix.IPV6_TRANSPARENT, 1); err != nil {
+						sockErr = err
+						return
+					}
+				}
+				if bypassMark != 0 {
+					sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, bypassMark)
+				}
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	pc, err := lc.ListenPacket(context.Background(), network, src.String())
+	if err != nil {
+		return nil, err
+	}
+	return pc.(*net.UDPConn), nil
+}
+
+func main() {
+	cfgPath := flag.String("c", "/opt/vproxyz/config.json", "path to config JSON")
+	flag.Parse()
+
+	cfg, err := loadConfig(*cfgPath)
+	if err != nil {
+		log.Fatalf("vproxyz: load config: %v", err)
+	}
+	mode, err := parseRuleMode(cfg.RuleMode)
+	if err != nil {
+		log.Fatalf("vproxyz: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// 1. Bind transparent TCP/UDP listeners BEFORE attaching TC filter so no packets are blackholed.
+	ln, err := listenTransparentTCP(ctx, cfg.ListenAddr)
+	if err != nil {
+		log.Fatalf("vproxyz: listen tcp %s: %v", cfg.ListenAddr, err)
+	}
+	defer ln.Close()
+
+	listenPort := 0
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+		listenPort = tcpAddr.Port
+	}
+	localIPs := collectLocalIPs()
+
+	var udpConn *net.UDPConn
+	if cfg.UDPEnabled {
+		udpConn, err = listenTransparentUDP(cfg.ListenAddr)
+		if err != nil {
+			log.Fatalf("vproxyz: listen udp %s: %v", cfg.ListenAddr, err)
+		}
+		defer udpConn.Close()
+	}
+
+	// 2. Load TC eBPF program & maps (unattached), populate CIDR rules first, then source whitelists.
+	if err := ebpf.LoadTC(ebpf.TCConfig{
+		Dev:        cfg.Dev,
+		ProxyMark:  cfg.ProxyMark,
+		RuleMode:   mode,
+		UDPEnabled: cfg.UDPEnabled,
+		Verbose:    cfg.Verbose,
+	}); err != nil {
+		log.Fatalf("vproxyz: load tc: %v", err)
+	}
+	defer ebpf.CloseTC()
+
+	if n, err := loadCIDRFile(cfg.BypassCIDRFile, ebpf.AddBypassCIDR); err != nil {
+		log.Fatalf("vproxyz: load bypass_cidr_file: %v", err)
+	} else if n > 0 {
+		log.Printf("vproxyz: loaded %d bypass CIDRs from %s", n, cfg.BypassCIDRFile)
+	}
+	if n, err := loadCIDRFile(cfg.MatchCIDRFile, ebpf.AddMatchCIDR); err != nil {
+		log.Fatalf("vproxyz: load match_cidr_file: %v", err)
+	} else if n > 0 {
+		log.Printf("vproxyz: loaded %d match CIDRs from %s", n, cfg.MatchCIDRFile)
+	}
+	for _, mac := range cfg.MacWhitelist {
+		if err := ebpf.AddMacToWhitelist(mac); err != nil {
+			log.Printf("vproxyz: skip mac %s: %v", mac, err)
+		}
+	}
+	for _, ip := range cfg.IPWhitelist {
+		if err := ebpf.AddIPToWhitelist(ip); err != nil {
+			log.Printf("vproxyz: skip ip %s: %v", ip, err)
+		}
+	}
+
+	// 3. Start forwarding workers, then atomically attach TC filter as the final step.
+	upstream := socks.NewSocks5Proxy(cfg.UpstreamSOCKS, "", "")
+	dialControl := markControl(cfg.BypassMark)
+
+	var nat *udpNAT
+	if cfg.UDPEnabled && udpConn != nil {
+		nat = newUDPNAT(upstream, dialControl, cfg.BypassMark, listenPort, localIPs, cfg.Verbose)
+		defer nat.closeAll()
+		go func() {
+			<-ctx.Done()
+			_ = udpConn.Close()
+			nat.closeAll()
+		}()
+		go runUDP(ctx, udpConn, nat)
+	}
+
+	if err := ebpf.AttachTC(cfg.Dev); err != nil {
+		log.Fatalf("vproxyz: attach tc on %s: %v", cfg.Dev, err)
+	}
+
+	log.Printf("vproxyz started: dev=%s listen=%s upstream=%s mark=0x%x rule_mode=%s udp=%v",
+		cfg.Dev, cfg.ListenAddr, cfg.UpstreamSOCKS, cfg.ProxyMark, cfg.RuleMode, cfg.UDPEnabled)
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	var tcpWG sync.WaitGroup
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				done := make(chan struct{})
+				go func() {
+					tcpWG.Wait()
+					close(done)
+				}()
+				select {
+				case <-done:
+				case <-time.After(defaultShutdownGraceDelay):
+				}
+				return
+			default:
+				continue
+			}
+		}
+		tcpWG.Add(1)
+		go func(c net.Conn) {
+			defer tcpWG.Done()
+			handleTCP(ctx, c, upstream, dialControl, listenPort, localIPs, cfg.Verbose)
+		}(conn)
+	}
+}
