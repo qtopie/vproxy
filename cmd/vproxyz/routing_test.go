@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/qtopie/vproxy/internal/dns"
 	"github.com/qtopie/vproxy/proxy/ebpf"
+	"github.com/qtopie/vproxy/proxy/sniff"
 	"github.com/qtopie/vproxy/socks"
 )
 
@@ -128,19 +130,19 @@ func buildTLSClientHello(serverName string) []byte {
 
 func TestExtractTLSSNIAndHTTPHost(t *testing.T) {
 	hello := buildTLSClientHello("api.claude.ai")
-	if got := extractTLSSNI(hello); got != "api.claude.ai" {
-		t.Fatalf("extractTLSSNI = %q, want api.claude.ai", got)
+	if got := sniff.ExtractTLSSNI(hello); got != "api.claude.ai" {
+		t.Fatalf("ExtractTLSSNI = %q, want api.claude.ai", got)
 	}
 	// Truncated prefixes must never panic.
 	for i := 0; i < 20 && i < len(hello); i++ {
-		_ = extractTLSSNI(hello[:i])
+		_ = sniff.ExtractTLSSNI(hello[:i])
 	}
 
 	req := []byte("GET / HTTP/1.1\r\nHost: www.facebook.com:80\r\nUser-Agent: test\r\n\r\n")
-	if got := extractHTTPHost(req); got != "www.facebook.com" {
-		t.Fatalf("extractHTTPHost = %q, want www.facebook.com", got)
+	if got := sniff.ExtractHTTPHost(req); got != "www.facebook.com" {
+		t.Fatalf("ExtractHTTPHost = %q, want www.facebook.com", got)
 	}
-	if got := extractHTTPHost([]byte("SSH-2.0-OpenSSH\r\nHost: evil.com\r\n\r\n")); got != "" {
+	if got := sniff.ExtractHTTPHost([]byte("SSH-2.0-OpenSSH\r\nHost: evil.com\r\n\r\n")); got != "" {
 		t.Fatalf("expected empty host for non-HTTP payload, got %q", got)
 	}
 }
@@ -157,31 +159,34 @@ func buildDNSQuery(id uint16, domain string, qtype uint16) []byte {
 	msg = append(msg, 0x00)
 	tail := make([]byte, 4)
 	binary.BigEndian.PutUint16(tail[0:2], qtype)
-	binary.BigEndian.PutUint16(tail[2:4], dnsClassIN)
+	binary.BigEndian.PutUint16(tail[2:4], dns.ClassIN)
 	return append(msg, tail...)
 }
 
 func TestFakeIPPoolAndDNSResponse(t *testing.T) {
-	pool := newFakeIPPool()
-	ip1 := pool.Allocate("claude.ai")
-	ip2 := pool.Allocate("CLAUDE.AI.")
+	pool, err := dns.NewFakeIPPool("198.18.0.0/15")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip1 := pool.GetIP("claude.ai")
+	ip2 := pool.GetIP("CLAUDE.AI.")
 	if !ip1.Equal(ip2) {
 		t.Fatalf("expected stable Fake-IP, got %v vs %v", ip1, ip2)
 	}
-	if !isFakeIP(ip1) {
+	if !pool.IsFakeIP(ip1) {
 		t.Fatalf("expected %v to be in 198.18.0.0/15", ip1)
 	}
-	if dom, ok := pool.Lookup(ip1); !ok || dom != "claude.ai" {
-		t.Fatalf("Lookup(%v) = (%q, %v), want (claude.ai, true)", ip1, dom, ok)
+	if dom := pool.GetDomain(ip1); dom != "claude.ai" {
+		t.Fatalf("GetDomain(%v) = %q, want claude.ai", ip1, dom)
 	}
 
 	// A query returns Fake-IP answer.
-	qA := buildDNSQuery(0x1234, "claude.ai", dnsTypeA)
-	name, qtype, qclass, qend, err := parseDNSQuestion(qA)
-	if err != nil || name != "claude.ai" || qtype != dnsTypeA || qclass != dnsClassIN {
-		t.Fatalf("parseDNSQuestion A unexpected: %q %d %d %v", name, qtype, qclass, err)
+	qA := buildDNSQuery(0x1234, "claude.ai", dns.TypeA)
+	name, qtype, qclass, qend, err := dns.ParseQuestion(qA)
+	if err != nil || name != "claude.ai" || qtype != dns.TypeA || qclass != dns.ClassIN {
+		t.Fatalf("ParseQuestion A unexpected: %q %d %d %v", name, qtype, qclass, err)
 	}
-	respA := buildFakeIPResponse(qA, qend, qtype, ip1)
+	respA := dns.BuildFakeIPResponse(qA, qend, qtype, ip1)
 	if binary.BigEndian.Uint16(respA[6:8]) != 1 {
 		t.Fatalf("expected ANCOUNT=1 for A response")
 	}
@@ -191,12 +196,12 @@ func TestFakeIPPoolAndDNSResponse(t *testing.T) {
 	}
 
 	// AAAA query returns empty NOERROR (ANCOUNT=0).
-	qAAAA := buildDNSQuery(0x5678, "claude.ai", dnsTypeAAAA)
-	_, qtype, _, qend, err = parseDNSQuestion(qAAAA)
+	qAAAA := buildDNSQuery(0x5678, "claude.ai", dns.TypeAAAA)
+	_, qtype, _, qend, err = dns.ParseQuestion(qAAAA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	respAAAA := buildFakeIPResponse(qAAAA, qend, qtype, nil)
+	respAAAA := dns.BuildFakeIPResponse(qAAAA, qend, qtype, nil)
 	if binary.BigEndian.Uint16(respAAAA[6:8]) != 0 || (respAAAA[3]&0x0F) != 0 {
 		t.Fatalf("expected empty NOERROR for AAAA response, got ANCOUNT=%d rcode=%d",
 			binary.BigEndian.Uint16(respAAAA[6:8]), respAAAA[3]&0x0F)

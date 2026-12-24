@@ -26,6 +26,7 @@ import (
 	"github.com/qtopie/vproxy/internal/mitm"
 	"github.com/qtopie/vproxy/proxy/driver"
 	"github.com/qtopie/vproxy/proxy/ebpf"
+	"github.com/qtopie/vproxy/proxy/sniff"
 	"github.com/qtopie/vproxy/proxy/tproxy"
 	"github.com/qtopie/vproxy/socks"
 	"go.opentelemetry.io/otel/attribute"
@@ -95,54 +96,8 @@ func sniffSNI(conn *PeekingConn) (string, error) {
 }
 
 func extractSNIFromPayload(payload []byte) (string, error) {
-	if len(payload) < 42 {
-		return "", fmt.Errorf("payload too short")
-	}
-	if payload[0] != 1 {
-		return "", fmt.Errorf("not a ClientHello message")
-	}
-
-	sessionIDLen := int(payload[38])
-	offset := 39 + sessionIDLen
-
-	if offset+2 > len(payload) {
-		return "", fmt.Errorf("invalid ClientHello")
-	}
-	cipherSuitesLen := int(payload[offset])<<8 | int(payload[offset+1])
-	offset += 2 + cipherSuitesLen
-
-	if offset+1 > len(payload) {
-		return "", fmt.Errorf("invalid ClientHello")
-	}
-	compressionMethodsLen := int(payload[offset])
-	offset += 1 + compressionMethodsLen
-
-	if offset+2 > len(payload) {
-		return "", fmt.Errorf("no extensions")
-	}
-	extensionsLen := int(payload[offset])<<8 | int(payload[offset+1])
-	offset += 2
-
-	end := offset + extensionsLen
-	if end > len(payload) {
-		end = len(payload)
-	}
-
-	for offset+4 <= end {
-		extType := int(payload[offset])<<8 | int(payload[offset+1])
-		extLen := int(payload[offset+2])<<8 | int(payload[offset+3])
-		offset += 4
-
-		if extType == 0 { // Server Name Indication
-			if extLen >= 5 && offset+5 <= end {
-				nameLen := int(payload[offset+3])<<8 | int(payload[offset+4])
-				if offset+5+nameLen <= end {
-					return string(payload[offset+5 : offset+5+nameLen]), nil
-				}
-			}
-			break
-		}
-		offset += extLen
+	if host := sniff.ExtractTLSSNIPayload(payload); host != "" {
+		return host, nil
 	}
 	return "", fmt.Errorf("SNI not found")
 }

@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/qtopie/vproxy/internal/dns"
 	"github.com/qtopie/vproxy/proxy/ebpf"
 	"github.com/qtopie/vproxy/socks"
 	"golang.org/x/sys/unix"
@@ -370,7 +371,7 @@ type tcpRouter struct {
 	ruleMode    uint8
 	matchCIDRs  []*net.IPNet
 	domains     *domainMatcher
-	fakeIPs     *fakeIPPool
+	fakeIPs     *dns.FakeIPPool
 	listenPort  int
 	localIPs    map[string]struct{}
 	verbose     bool
@@ -397,7 +398,7 @@ func (r *tcpRouter) handle(ctx context.Context, client net.Conn) {
 	useProxy := true
 
 	// 1. Fake-IP lookup always takes priority and recovers the original domain.
-	if dom, ok := r.fakeIPs.Lookup(dstIP); ok {
+	if dom := r.fakeIPs.GetDomain(dstIP); dom != "" {
 		dialTarget = net.JoinHostPort(dom, port)
 		useProxy = true
 	} else if r.ruleMode == ebpf.RuleModeDirect {
@@ -469,7 +470,7 @@ type udpSession struct {
 type udpNAT struct {
 	upstream    *socks.Socks5Proxy
 	dialControl func(network, address string, c syscall.RawConn) error
-	fakeIPs     *fakeIPPool
+	fakeIPs     *dns.FakeIPPool
 	replyFn     udpReplyFunc
 	idleTTL     time.Duration
 	maxSessions int
@@ -597,7 +598,7 @@ func (n *udpNAT) handlePacket(ctx context.Context, clientAddr, origDst *net.UDPA
 		return
 	}
 	targetStr := origDst.String()
-	if dom, ok := n.fakeIPs.Lookup(origDst.IP); ok {
+	if dom := n.fakeIPs.GetDomain(origDst.IP); dom != "" {
 		targetStr = net.JoinHostPort(dom, strconv.Itoa(origDst.Port))
 	}
 	dstAddr := socks.ParseAddr(targetStr)
@@ -869,10 +870,13 @@ func main() {
 	}
 
 	// Optional built-in DNS Fake-IP server for domain-based TCP & UDP/QUIC routing.
-	var fakeIPs *fakeIPPool
+	var fakeIPs *dns.FakeIPPool
 	dialControl := markControl(cfg.BypassMark)
 	if strings.TrimSpace(cfg.DNSListenAddr) != "" {
-		fakeIPs = newFakeIPPool()
+		fakeIPs, err = dns.NewFakeIPPool("198.18.0.0/15")
+		if err != nil {
+			log.Fatalf("vproxyz: init fake-ip pool: %v", err)
+		}
 		// Ensure Fake-IP range (198.18.0.0/15) is matched in allowlist mode for both TCP and UDP.
 		if err := ebpf.AddMatchCIDR("198.18.0.0/15"); err != nil {
 			log.Fatalf("vproxyz: add fake-ip cidr: %v", err)

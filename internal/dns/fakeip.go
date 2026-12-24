@@ -4,7 +4,14 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
+)
+
+const (
+	TypeA    uint16 = 1
+	TypeAAAA uint16 = 28
+	ClassIN  uint16 = 1
 )
 
 // FakeIPPool manages allocation of fake IP addresses.
@@ -28,7 +35,7 @@ func NewFakeIPPool(cidr string) (*FakeIPPool, error) {
 	ones, bits := ipnet.Mask.Size()
 	total := uint32(1 << uint(bits-ones))
 	minIP := binary.BigEndian.Uint32(ipnet.IP)
-	
+
 	return &FakeIPPool{
 		subnet:     ipnet,
 		minIP:      minIP + 2, // Skip network and .1
@@ -39,11 +46,22 @@ func NewFakeIPPool(cidr string) (*FakeIPPool, error) {
 	}, nil
 }
 
+func normalizeDomain(d string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+}
+
 func (p *FakeIPPool) GetIP(domain string) net.IP {
+	if p == nil {
+		return nil
+	}
+	d := normalizeDomain(domain)
+	if d == "" {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if ip, ok := p.domainToIP[domain]; ok {
+	if ip, ok := p.domainToIP[d]; ok {
 		return uint32ToIP(ip)
 	}
 
@@ -52,22 +70,36 @@ func (p *FakeIPPool) GetIP(domain string) net.IP {
 	if p.current > p.maxIP {
 		p.current = p.minIP
 	}
+	// Evict previous domain mapping when reusing an IP slot on wraparound.
+	if oldDomain, exists := p.ipToDomain[ip]; exists && oldDomain != d {
+		delete(p.domainToIP, oldDomain)
+	}
 
-	p.domainToIP[domain] = ip
-	p.ipToDomain[ip] = domain
+	p.domainToIP[d] = ip
+	p.ipToDomain[ip] = d
 
 	return uint32ToIP(ip)
 }
 
 func (p *FakeIPPool) GetDomain(ip net.IP) string {
+	if p == nil || ip == nil {
+		return ""
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return ""
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	v := binary.BigEndian.Uint32(ip.To4())
+	v := binary.BigEndian.Uint32(v4)
 	return p.ipToDomain[v]
 }
 
 func (p *FakeIPPool) IsFakeIP(ip net.IP) bool {
+	if p == nil || ip == nil {
+		return false
+	}
 	return p.subnet.Contains(ip)
 }
 
@@ -103,73 +135,72 @@ func HijackPacket(raw []byte) ([]byte, string, bool) {
 	return resp, domain, true
 }
 
-// Simple DNS packet handling
-
-func HandleDNSQuery(query []byte) ([]byte, string, error) {
+// ParseQuestion parses the single question section of a DNS query packet.
+func ParseQuestion(query []byte) (domain string, qType, qClass uint16, qEnd int, err error) {
 	if len(query) < 12 {
-		return nil, "", fmt.Errorf("packet too short")
+		return "", 0, 0, 0, fmt.Errorf("packet too short")
 	}
-
-	// Transaction ID
-	id := query[:2]
-	// Flags: response, authoritative, recursion desired
-	// We want to return a standard response: 0x8180 (Standard query response, No error)
-	flags := []byte{0x81, 0x80}
-
-	// Questions count
 	qdCount := binary.BigEndian.Uint16(query[4:6])
 	if qdCount != 1 {
-		return nil, "", fmt.Errorf("only single question supported")
+		return "", 0, 0, 0, fmt.Errorf("only single question supported")
 	}
-
-	// Parse domain name
 	domain, offset, err := parseDomain(query, 12)
+	if err != nil {
+		return "", 0, 0, 0, err
+	}
+	if offset+4 > len(query) {
+		return "", 0, 0, 0, fmt.Errorf("truncated question")
+	}
+	qType = binary.BigEndian.Uint16(query[offset : offset+2])
+	qClass = binary.BigEndian.Uint16(query[offset+2 : offset+4])
+	return normalizeDomain(domain), qType, qClass, offset + 4, nil
+}
+
+// BuildFakeIPResponse constructs a minimal RFC 1035 response for an A record
+// (with fakeIP) or an empty NOERROR response (for AAAA / non-A queries).
+func BuildFakeIPResponse(query []byte, qEnd int, qType uint16, fakeIP net.IP) []byte {
+	question := query[12:qEnd]
+	hasAnswer := qType == TypeA && fakeIP != nil && fakeIP.To4() != nil
+
+	respLen := 12 + len(question)
+	if hasAnswer {
+		respLen += 16 // ptr(2) + type(2) + class(2) + ttl(4) + rdlen(2) + ipv4(4)
+	}
+	resp := make([]byte, respLen)
+	copy(resp[0:2], query[0:2])
+	resp[2] = 0x81 | (query[2] & 0x01)
+	resp[3] = 0x80
+	copy(resp[4:6], query[4:6])
+	if hasAnswer {
+		binary.BigEndian.PutUint16(resp[6:8], 1)
+	}
+	copy(resp[12:12+len(question)], question)
+	if hasAnswer {
+		off := 12 + len(question)
+		binary.BigEndian.PutUint16(resp[off:off+2], 0xC00C)
+		binary.BigEndian.PutUint16(resp[off+2:off+4], TypeA)
+		binary.BigEndian.PutUint16(resp[off+4:off+6], ClassIN)
+		binary.BigEndian.PutUint32(resp[off+6:off+10], 60)
+		binary.BigEndian.PutUint16(resp[off+10:off+12], 4)
+		copy(resp[off+12:off+16], fakeIP.To4())
+	}
+	return resp
+}
+
+// HandleDNSQuery inspects a raw DNS query and builds a Fake-IP response using GlobalPool.
+func HandleDNSQuery(query []byte) ([]byte, string, error) {
+	domain, qType, _, qEnd, err := ParseQuestion(query)
 	if err != nil {
 		return nil, "", err
 	}
-
-	// Question type and class
-	qType := binary.BigEndian.Uint16(query[offset : offset+2])
-	// We only care about A records (Type 1)
-	if qType != 1 {
-		if qType == 28 { // AAAA
-			// Return empty NOERROR response
-			resp := make([]byte, 0, 12+len(query[12:offset+4]))
-			resp = append(resp, id...)
-			resp = append(resp, 0x81, 0x80)            // response, no error
-			resp = append(resp, query[4:6]...)         // QDCOUNT
-			resp = append(resp, 0, 0)                  // ANCOUNT = 0
-			resp = append(resp, 0, 0)                  // NSCOUNT
-			resp = append(resp, 0, 0)                  // ARCOUNT
-			resp = append(resp, query[12:offset+4]...) // Question section
-			return resp, domain, nil
+	if qType != TypeA {
+		if qType == TypeAAAA {
+			return BuildFakeIPResponse(query, qEnd, qType, nil), domain, nil
 		}
 		return nil, domain, fmt.Errorf("only A and AAAA records supported")
 	}
-
 	fakeIP := GlobalPool.GetIP(domain)
-
-	// Build response
-	resp := make([]byte, 0, 512)
-	resp = append(resp, id...)
-	resp = append(resp, flags...)
-	resp = append(resp, query[4:6]...) // QDCOUNT
-	resp = append(resp, 0, 1)         // ANCOUNT = 1
-	resp = append(resp, 0, 0)         // NSCOUNT
-	resp = append(resp, 0, 0)         // ARCOUNT
-
-	// Question section
-	resp = append(resp, query[12:offset+4]...)
-
-	// Answer section
-	resp = append(resp, 0xc0, 0x0c)           // Name (pointer to domain in question)
-	resp = append(resp, 0, 1)                 // Type A
-	resp = append(resp, 0, 1)                 // Class IN
-	resp = append(resp, 0, 0, 0, 60)          // TTL 60s
-	resp = append(resp, 0, 4)                 // Data length 4
-	resp = append(resp, fakeIP.To4()...)      // IP address
-
-	return resp, domain, nil
+	return BuildFakeIPResponse(query, qEnd, qType, fakeIP), domain, nil
 }
 
 func parseDomain(data []byte, offset int) (string, int, error) {

@@ -69,7 +69,6 @@ func TestVproxyzNoHeavyDeps(t *testing.T) {
 		"github.com/qtopie/cosmos-plugin-sdk",
 		"github.com/hashicorp/go-plugin",
 		"github.com/qtopie/vproxy/proxy/tproxy",
-		"github.com/qtopie/vproxy/internal/dns",
 	}
 
 	var found []string
