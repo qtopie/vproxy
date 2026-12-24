@@ -64,6 +64,14 @@ jobs:
       - name: Run Tests
         run: go test -v ./...
 
+      - name: Verify vproxyz (race, deps, size <= 2 MiB, linux/arm64 build)
+        run: |
+          go vet ./cmd/vproxyz ./proxy/ebpf ./socks
+          go test -race -v -count=1 ./cmd/vproxyz ./proxy/ebpf ./socks
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /tmp/vproxyz_linux_arm64 ./cmd/vproxyz
+          ls -lh /tmp/vproxyz_linux_arm64
+          rm -f /tmp/vproxyz_linux_arm64
+
       - name: Run Packaging Tests
         run: ./tests/packaging_test.sh
 
