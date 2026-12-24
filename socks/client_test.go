@@ -220,4 +220,47 @@ func TestDialSocks5(t *testing.T) {
 	defer c.Close()
 }
 
+func TestClientConnect_PreservesStreamAndSupportsIPv6Reply(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply []byte
+	}{
+		{
+			name:  "ipv4_bnd",
+			reply: []byte{Version5, 0x00, 0x00, AtypIPv4, 127, 0, 0, 1, 0x04, 0x38},
+		},
+		{
+			name:  "ipv6_bnd",
+			reply: append([]byte{Version5, 0x00, 0x00, AtypIPv6}, append(net.IPv6loopback, 0x04, 0x38)...),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+
+			go func() {
+				buf := make([]byte, 64)
+				_, _ = io.ReadFull(server, buf[:3]) // greeting
+				_, _ = server.Write([]byte{Version5, 0x00})
+				_, _ = io.ReadFull(server, buf[:3]) // VER CMD RSV
+				_, _ = ReadAddr(server)             // DST
+				_, _ = server.Write(tc.reply)
+				_, _ = server.Write([]byte("BANNER"))
+			}()
+
+			if err := ClientConnect(client, "example.com:443"); err != nil {
+				t.Fatalf("ClientConnect failed: %v", err)
+			}
+			got := make([]byte, 6)
+			if _, err := io.ReadFull(client, got); err != nil {
+				t.Fatalf("read banner after ClientConnect: %v", err)
+			}
+			if string(got) != "BANNER" {
+				t.Fatalf("banner corrupted: got %q, want %q", string(got), "BANNER")
+			}
+		})
+	}
+}
+
 

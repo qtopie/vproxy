@@ -306,9 +306,73 @@ func (s *Socks5Proxy) DialTCP(ctx context.Context, targetAddr string, timeout ti
 	return conn, nil
 }
 
-// DialUDP implements SOCKS5 UDP ASSOCIATE.
-func (s *Socks5Proxy) DialUDP(ctx context.Context, targetAddr string, timeout time.Duration, control func(network, address string, c syscall.RawConn) error) (net.Conn, error) {
-	// 1. 建立 TCP 控制连接
+// UDPAssociate represents an active SOCKS5 UDP ASSOCIATE session capable of
+// multiplexing datagrams to/from arbitrary targets over a single control + relay channel.
+type UDPAssociate struct {
+	ctrlConn net.Conn
+	udpConn  *net.UDPConn
+}
+
+// SendTo encapsulates payload with a SOCKS5 UDP header for dst and writes it to the relay.
+func (u *UDPAssociate) SendTo(dst Addr, payload []byte) error {
+	if len(dst) == 0 {
+		return ErrAddressNotSupported
+	}
+	pkt := make([]byte, 3+len(dst)+len(payload))
+	copy(pkt[3:], dst)
+	copy(pkt[3+len(dst):], payload)
+	_, err := u.udpConn.Write(pkt)
+	return err
+}
+
+// RecvFrom reads a SOCKS5 UDP datagram from the relay and returns the payload
+// copied into b along with the source SOCKS address.
+func (u *UDPAssociate) RecvFrom(b []byte) (int, Addr, error) {
+	buf := make([]byte, 65535)
+	n, err := u.udpConn.Read(buf)
+	if err != nil {
+		return 0, nil, err
+	}
+	if n < 4 {
+		return 0, nil, io.ErrUnexpectedEOF
+	}
+	// RFC 1928: drop fragmented UDP datagrams if FRAG != 0.
+	if buf[2] != 0 {
+		return 0, nil, fmt.Errorf("fragmented socks5 udp packet not supported (frag=%d)", buf[2])
+	}
+	addr := SplitAddr(buf[3:n])
+	if addr == nil {
+		return 0, nil, fmt.Errorf("invalid socks udp header")
+	}
+	src := make(Addr, len(addr))
+	copy(src, addr)
+	dataOffset := 3 + len(addr)
+	copied := copy(b, buf[dataOffset:n])
+	return copied, src, nil
+}
+
+// SetReadDeadline sets the read deadline on the underlying UDP relay socket.
+func (u *UDPAssociate) SetReadDeadline(t time.Time) error {
+	return u.udpConn.SetReadDeadline(t)
+}
+
+// SetDeadline sets both read and write deadlines on the underlying UDP relay socket.
+func (u *UDPAssociate) SetDeadline(t time.Time) error {
+	return u.udpConn.SetDeadline(t)
+}
+
+// Close closes both the TCP control connection and the UDP relay socket.
+func (u *UDPAssociate) Close() error {
+	_ = u.ctrlConn.Close()
+	return u.udpConn.Close()
+}
+
+// DialUDPAssociate establishes a SOCKS5 UDP ASSOCIATE session without binding to a single target.
+func (s *Socks5Proxy) DialUDPAssociate(ctx context.Context, timeout time.Duration, control func(network, address string, c syscall.RawConn) error) (*UDPAssociate, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	// 1. 建立 TCP 控制连接（ControlDialer 会为握手设置初始 deadline）
 	d := &ControlDialer{
 		Context: ctx,
 		Timeout: timeout,
@@ -319,34 +383,55 @@ func (s *Socks5Proxy) DialUDP(ctx context.Context, targetAddr string, timeout ti
 		return nil, fmt.Errorf("udp associate: failed to connect to socks server: %w", err)
 	}
 
-	// 2. SOCKS5 认证与 UDP ASSOCIATE 请求
-	// 简单的无认证握手
+	// 2. SOCKS5 认证与 UDP ASSOCIATE 请求（无认证握手）
 	if _, err := ctrlConn.Write([]byte{Version5, 1, 0}); err != nil {
-		ctrlConn.Close()
+		_ = ctrlConn.Close()
 		return nil, err
 	}
 	buf := make([]byte, MaxAddrLen)
 	if _, err := io.ReadFull(ctrlConn, buf[:2]); err != nil {
-		ctrlConn.Close()
+		_ = ctrlConn.Close()
 		return nil, err
+	}
+	if buf[0] != Version5 || buf[1] != 0x00 {
+		_ = ctrlConn.Close()
+		return nil, ErrConnectionNotAllowed
 	}
 
 	// 发送 UDP ASSOCIATE 请求 (地址设为 0.0.0.0:0)
 	req := []byte{Version5, CmdUDPAssociate, 0, AtypIPv4, 0, 0, 0, 0, 0, 0}
 	if _, err := ctrlConn.Write(req); err != nil {
-		ctrlConn.Close()
+		_ = ctrlConn.Close()
 		return nil, err
 	}
 
-	// 读取服务器返回的 BND.ADDR 和 BND.PORT
+	// 读取服务器返回的 VER, REP, RSV
 	if _, err := io.ReadFull(ctrlConn, buf[:3]); err != nil {
-		ctrlConn.Close()
+		_ = ctrlConn.Close()
 		return nil, err
+	}
+	if buf[0] != Version5 {
+		_ = ctrlConn.Close()
+		return nil, ErrGeneralFailure
+	}
+	if buf[1] != 0x00 {
+		_ = ctrlConn.Close()
+		return nil, Error(buf[1])
 	}
 	relayAddr, err := readAddr(ctrlConn, buf)
 	if err != nil {
-		ctrlConn.Close()
+		_ = ctrlConn.Close()
 		return nil, err
+	}
+
+	// 若服务端返回 0.0.0.0 / :: 作为 BND.ADDR，则回退到 TCP 控制连接的对端 IP
+	relayTarget := relayAddr.String()
+	if rHost, rPort, splitErr := net.SplitHostPort(relayTarget); splitErr == nil {
+		if rIP := net.ParseIP(rHost); rIP != nil && rIP.IsUnspecified() {
+			if tcpRemote, ok := ctrlConn.RemoteAddr().(*net.TCPAddr); ok && tcpRemote.IP != nil {
+				relayTarget = net.JoinHostPort(tcpRemote.IP.String(), rPort)
+			}
+		}
 	}
 
 	// 3. 创建本地 UDP Socket 准备与服务器的转发地址通信
@@ -360,76 +445,64 @@ func (s *Socks5Proxy) DialUDP(ctx context.Context, targetAddr string, timeout ti
 		Timeout: timeout,
 		Control: control,
 	}
-	udpConn, err := nd.DialContext(ctx, "udp", relayAddr.String())
-	if err != nil {
-		ctrlConn.Close()
-		return nil, fmt.Errorf("udp associate: failed to dial relay: %w", err)
+	if rHost, _, splitErr := net.SplitHostPort(relayTarget); splitErr == nil {
+		if rIP := net.ParseIP(rHost); rIP != nil && rIP.IsLoopback() {
+			nd.Control = nil
+		}
 	}
-
-	target := ParseAddr(targetAddr)
-	if target == nil {
-		ctrlConn.Close()
-		udpConn.Close()
-		return nil, fmt.Errorf("invalid target address: %s", targetAddr)
+	udpConn, err := nd.DialContext(ctx, "udp", relayTarget)
+	if err != nil {
+		_ = ctrlConn.Close()
+		return nil, fmt.Errorf("udp associate: failed to dial relay %s: %w", relayTarget, err)
 	}
 
 	// Handshake successful, reset ctrlConn deadline so the associate TCP control connection doesn't timeout!
-	ctrlConn.SetDeadline(time.Time{})
+	_ = ctrlConn.SetDeadline(time.Time{})
 
-	return &socksUDPConn{
-		UDPConn:  udpConn.(*net.UDPConn),
+	return &UDPAssociate{
 		ctrlConn: ctrlConn,
-		target:   target,
+		udpConn:  udpConn.(*net.UDPConn),
+	}, nil
+}
+
+// DialUDP implements SOCKS5 UDP ASSOCIATE bound to a single targetAddr.
+func (s *Socks5Proxy) DialUDP(ctx context.Context, targetAddr string, timeout time.Duration, control func(network, address string, c syscall.RawConn) error) (net.Conn, error) {
+	target := ParseAddr(targetAddr)
+	if target == nil {
+		return nil, fmt.Errorf("invalid target address: %s", targetAddr)
+	}
+	assoc, err := s.DialUDPAssociate(ctx, timeout, control)
+	if err != nil {
+		return nil, err
+	}
+	return &socksUDPConn{
+		UDPConn: assoc.udpConn,
+		assoc:   assoc,
+		target:  target,
 	}, nil
 }
 
 // socksUDPConn wraps a UDP connection with SOCKS5 encapsulation.
 type socksUDPConn struct {
 	*net.UDPConn
-	ctrlConn net.Conn
-	target   Addr
+	assoc  *UDPAssociate
+	target Addr
 }
 
 func (c *socksUDPConn) Write(b []byte) (int, error) {
-	// 封装头部: [RSV(2)|FRAG(1)|ATYP(1)|DST.ADDR|DST.PORT|DATA]
-	// 1. 准备 RSV(2) + FRAG(1) = 3 字节零
-	header := []byte{0, 0, 0}
-	// 2. 拼接目标地址和原始数据
-	payload := append(header, c.target...)
-	payload = append(payload, b...)
-
-	_, err := c.UDPConn.Write(payload)
-	if err != nil {
+	if err := c.assoc.SendTo(c.target, b); err != nil {
 		return 0, err
 	}
 	return len(b), nil
 }
 
 func (c *socksUDPConn) Read(b []byte) (int, error) {
-	buf := make([]byte, 65535)
-	n, err := c.UDPConn.Read(buf)
-	if err != nil {
-		return 0, err
-	}
-	if n < 4 {
-		return 0, io.ErrUnexpectedEOF
-	}
-
-	// 简单的头部解析 (跳过 RSV, FRAG)
-	// 解析地址以确定数据起始偏移
-	addr := SplitAddr(buf[3:])
-	if addr == nil {
-		return 0, fmt.Errorf("invalid socks udp header")
-	}
-
-	dataOffset := 3 + len(addr)
-	copy(b, buf[dataOffset:n])
-	return n - dataOffset, nil
+	n, _, err := c.assoc.RecvFrom(b)
+	return n, err
 }
 
 func (c *socksUDPConn) Close() error {
-	_ = c.ctrlConn.Close()
-	return c.UDPConn.Close()
+	return c.assoc.Close()
 }
 
 // ClientConnect performs a SOCKS5 client CONNECT handshake over an existing
@@ -439,14 +512,14 @@ func (c *socksUDPConn) Close() error {
 // the SOCKS server (e.g. from a warm connection pool).
 func ClientConnect(conn net.Conn, target string) error {
 	// greeting: VER, NMETHODS, METHODS
-	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+	if _, err := conn.Write([]byte{Version5, 1, 0}); err != nil {
 		return err
 	}
 	buf := make([]byte, MaxAddrLen)
 	if _, err := io.ReadFull(conn, buf[:2]); err != nil {
 		return err
 	}
-	if buf[1] == 0xFF {
+	if buf[0] != Version5 || buf[1] != 0x00 {
 		return ErrConnectionNotAllowed
 	}
 
@@ -455,20 +528,23 @@ func ClientConnect(conn net.Conn, target string) error {
 		return ErrAddressNotSupported
 	}
 
-	req := append([]byte{5, 1, 0}, addr...)
+	req := append([]byte{Version5, CmdConnect, 0}, addr...)
 	if _, err := conn.Write(req); err != nil {
 		return err
 	}
 
-	// read reply header
-	if _, err := io.ReadFull(conn, buf[:4]); err != nil {
+	// read reply header: VER, REP, RSV (ATYP is read by readAddr below)
+	if _, err := io.ReadFull(conn, buf[:3]); err != nil {
 		return err
+	}
+	if buf[0] != Version5 {
+		return ErrGeneralFailure
 	}
 	if buf[1] != 0x00 {
 		return Error(buf[1])
 	}
-	// consume bind addr
-	if _, err := readAddr(conn, make([]byte, MaxAddrLen)); err != nil {
+	// consume bind addr (ATYP + BND.ADDR + BND.PORT)
+	if _, err := readAddr(conn, buf); err != nil {
 		return err
 	}
 
