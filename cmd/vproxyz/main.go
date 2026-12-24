@@ -36,19 +36,26 @@ const (
 // Config holds all runtime settings loaded from an external JSON file.
 // No routing lists, regions, or policy rules are hardcoded in this binary.
 type Config struct {
-	Dev            string   `json:"dev"`
-	ListenAddr     string   `json:"listen_addr"`
-	UpstreamSOCKS  string   `json:"upstream_socks"`
-	ProxyMark      int      `json:"proxy_mark"`
-	BypassMark     int      `json:"bypass_mark"`
-	RuleMode       string   `json:"rule_mode"` // "all" | "bypass" | "allowlist"
-	AllSources     bool     `json:"all_sources"`
-	MacWhitelist   []string `json:"mac_whitelist"`
-	IPWhitelist    []string `json:"ip_whitelist"`
-	BypassCIDRFile string   `json:"bypass_cidr_file"`
-	MatchCIDRFile  string   `json:"match_cidr_file"`
-	UDPEnabled     bool     `json:"udp_enabled"`
-	Verbose        bool     `json:"verbose"`
+	Dev              string   `json:"dev"`
+	ListenAddr       string   `json:"listen_addr"`
+	UpstreamSOCKS    string   `json:"upstream_socks"`
+	ProxyMark        int      `json:"proxy_mark"`
+	BypassMark       int      `json:"bypass_mark"`
+	RuleMode         string   `json:"rule_mode"` // "proxy"/"all" | "direct" | "bypass" | "allowlist"
+	AllSources       bool     `json:"all_sources"`
+	MacWhitelist     []string `json:"mac_whitelist"`
+	IPWhitelist      []string `json:"ip_whitelist"`
+	BypassCIDRFile   string   `json:"bypass_cidr_file"`
+	MatchCIDRFile    string   `json:"match_cidr_file"`
+	MatchDomainsFile string   `json:"match_domains_file"`
+	DNSListenAddr    string   `json:"dns_listen_addr"`
+	DNSUpstream      string   `json:"dns_upstream"`
+	UDPEnabled       bool     `json:"udp_enabled"`
+	Verbose          bool     `json:"verbose"`
+}
+
+func (c *Config) shouldAllowAllSources() bool {
+	return c.AllSources || (len(c.MacWhitelist) == 0 && len(c.IPWhitelist) == 0)
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -93,14 +100,16 @@ func (c *Config) validate() error {
 
 func parseRuleMode(mode string) (uint8, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "", "all":
+	case "", "all", "proxy":
 		return ebpf.RuleModeAll, nil
 	case "bypass":
 		return ebpf.RuleModeBypass, nil
 	case "allowlist":
 		return ebpf.RuleModeAllowlist, nil
+	case "direct":
+		return ebpf.RuleModeDirect, nil
 	default:
-		return 0, fmt.Errorf("unknown rule_mode %q (expected all|bypass|allowlist)", mode)
+		return 0, fmt.Errorf("unknown rule_mode %q (expected proxy|all|direct|bypass|allowlist)", mode)
 	}
 }
 
@@ -355,26 +364,98 @@ func relayBiDir(left, right net.Conn) {
 	wg.Wait()
 }
 
-func handleTCP(ctx context.Context, client net.Conn, upstream *socks.Socks5Proxy, dialControl func(network, address string, c syscall.RawConn) error, listenPort int, localIPs map[string]struct{}, verbose bool) {
+type tcpRouter struct {
+	upstream    *socks.Socks5Proxy
+	dialControl func(network, address string, c syscall.RawConn) error
+	ruleMode    uint8
+	matchCIDRs  []*net.IPNet
+	domains     *domainMatcher
+	fakeIPs     *fakeIPPool
+	listenPort  int
+	localIPs    map[string]struct{}
+	verbose     bool
+}
+
+func (r *tcpRouter) handle(ctx context.Context, client net.Conn) {
 	defer client.Close()
 	origDst := normalizeHostPort(client.LocalAddr().String())
-	if isSelfProxyTarget(origDst, listenPort, localIPs) {
-		if verbose {
+	if isSelfProxyTarget(origDst, r.listenPort, r.localIPs) {
+		if r.verbose {
 			log.Printf("vproxyz: drop self-loop tcp %s -> %s", client.RemoteAddr(), origDst)
 		}
 		return
 	}
 
-	target, err := upstream.DialTCP(ctx, origDst, defaultDialTimeout, dialControl)
+	host, port, err := net.SplitHostPort(origDst)
 	if err != nil {
-		if verbose {
-			log.Printf("vproxyz: tcp dial %s via %s failed: %v", origDst, upstream.Addr, err)
+		return
+	}
+	dstIP := net.ParseIP(host)
+
+	conn := client
+	dialTarget := origDst
+	useProxy := true
+
+	// 1. Fake-IP lookup always takes priority and recovers the original domain.
+	if dom, ok := r.fakeIPs.Lookup(dstIP); ok {
+		dialTarget = net.JoinHostPort(dom, port)
+		useProxy = true
+	} else if r.ruleMode == ebpf.RuleModeDirect {
+		useProxy = false
+	} else if r.ruleMode == ebpf.RuleModeAllowlist && r.domains.Len() > 0 {
+		// 2. In allowlist mode with domains, CIDR match proxies directly;
+		//    otherwise peek TLS SNI / HTTP Host to decide proxy vs direct.
+		if matchAnyCIDR(r.matchCIDRs, dstIP) {
+			useProxy = true
+		} else {
+			var sniffed string
+			conn, sniffed = sniffDomain(client, 1500*time.Millisecond)
+			if sniffed != "" && r.domains.Match(sniffed) {
+				dialTarget = net.JoinHostPort(sniffed, port)
+				useProxy = true
+				if r.verbose {
+					log.Printf("vproxyz: tcp domain match %s -> %s (proxy)", origDst, dialTarget)
+				}
+			} else {
+				useProxy = false
+				if r.verbose {
+					log.Printf("vproxyz: tcp domain miss %s (sni=%q) (direct)", origDst, sniffed)
+				}
+			}
+		}
+	}
+
+	var target net.Conn
+	if useProxy {
+		target, err = r.upstream.DialTCP(ctx, dialTarget, defaultDialTimeout, r.dialControl)
+	} else {
+		d := &net.Dialer{
+			Timeout: defaultDialTimeout,
+			Control: r.dialControl,
+		}
+		target, err = d.DialContext(ctx, "tcp", origDst)
+	}
+	if err != nil {
+		if r.verbose {
+			log.Printf("vproxyz: tcp dial %s (proxy=%v) failed: %v", dialTarget, useProxy, err)
 		}
 		return
 	}
 	defer target.Close()
 
-	relayBiDir(client, target)
+	relayBiDir(conn, target)
+}
+
+func handleTCP(ctx context.Context, client net.Conn, upstream *socks.Socks5Proxy, dialControl func(network, address string, c syscall.RawConn) error, listenPort int, localIPs map[string]struct{}, verbose bool) {
+	r := &tcpRouter{
+		upstream:    upstream,
+		dialControl: dialControl,
+		ruleMode:    ebpf.RuleModeAll,
+		listenPort:  listenPort,
+		localIPs:    localIPs,
+		verbose:     verbose,
+	}
+	r.handle(ctx, client)
 }
 
 type udpReplyFunc func(src *net.UDPAddr, clientAddr *net.UDPAddr, payload []byte) error
@@ -388,6 +469,7 @@ type udpSession struct {
 type udpNAT struct {
 	upstream    *socks.Socks5Proxy
 	dialControl func(network, address string, c syscall.RawConn) error
+	fakeIPs     *fakeIPPool
 	replyFn     udpReplyFunc
 	idleTTL     time.Duration
 	maxSessions int
@@ -514,7 +596,11 @@ func (n *udpNAT) handlePacket(ctx context.Context, clientAddr, origDst *net.UDPA
 		}
 		return
 	}
-	dstAddr := socks.ParseAddr(origDst.String())
+	targetStr := origDst.String()
+	if dom, ok := n.fakeIPs.Lookup(origDst.IP); ok {
+		targetStr = net.JoinHostPort(dom, strconv.Itoa(origDst.Port))
+	}
+	dstAddr := socks.ParseAddr(targetStr)
 	if dstAddr == nil {
 		return
 	}
@@ -670,6 +756,17 @@ func validateConfigDeep(cfg *Config) (bypassCount, matchCount int, err error) {
 	if matchCount, err = validateCIDRFile(cfg.MatchCIDRFile); err != nil {
 		return 0, 0, fmt.Errorf("match_cidr_file: %w", err)
 	}
+	if _, err := loadDomainFile(cfg.MatchDomainsFile); err != nil {
+		return 0, 0, fmt.Errorf("match_domains_file: %w", err)
+	}
+	if strings.TrimSpace(cfg.DNSListenAddr) != "" {
+		if strings.TrimSpace(cfg.DNSUpstream) == "" {
+			return 0, 0, fmt.Errorf("dns_upstream must not be empty when dns_listen_addr is set")
+		}
+		if _, _, err := net.SplitHostPort(cfg.DNSUpstream); err != nil {
+			return 0, 0, fmt.Errorf("invalid dns_upstream %q: %w", cfg.DNSUpstream, err)
+		}
+	}
 	return bypassCount, matchCount, nil
 }
 
@@ -682,19 +779,29 @@ func main() {
 	if err != nil {
 		log.Fatalf("vproxyz: load config: %v", err)
 	}
+	allowAllSources := cfg.shouldAllowAllSources()
 	if *validateOnly {
 		bypassN, matchN, err := validateConfigDeep(cfg)
 		if err != nil {
 			log.Fatalf("vproxyz: validate failed: %v", err)
 		}
-		log.Printf("vproxyz: config OK (dev=%s listen=%s upstream=%s rule_mode=%s all_sources=%v udp=%v bypass_cidrs=%d match_cidrs=%d macs=%d ips=%d)",
-			cfg.Dev, cfg.ListenAddr, cfg.UpstreamSOCKS, cfg.RuleMode, cfg.AllSources, cfg.UDPEnabled,
-			bypassN, matchN, len(cfg.MacWhitelist), len(cfg.IPWhitelist))
+		log.Printf("vproxyz: config OK (dev=%s listen=%s upstream=%s rule_mode=%s all_sources=%v udp=%v bypass_cidrs=%d match_cidrs=%d macs=%d ips=%d dns=%q)",
+			cfg.Dev, cfg.ListenAddr, cfg.UpstreamSOCKS, cfg.RuleMode, allowAllSources, cfg.UDPEnabled,
+			bypassN, matchN, len(cfg.MacWhitelist), len(cfg.IPWhitelist), cfg.DNSListenAddr)
 		return
 	}
 	mode, err := parseRuleMode(cfg.RuleMode)
 	if err != nil {
 		log.Fatalf("vproxyz: %v", err)
+	}
+
+	domains, err := loadDomainFile(cfg.MatchDomainsFile)
+	if err != nil {
+		log.Fatalf("vproxyz: load match_domains_file: %v", err)
+	}
+	matchCIDRList, err := parseCIDRListFile(cfg.MatchCIDRFile)
+	if err != nil {
+		log.Fatalf("vproxyz: parse match_cidr_file: %v", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -722,13 +829,18 @@ func main() {
 		defer udpConn.Close()
 	}
 
+	bypassEnabled := strings.TrimSpace(cfg.BypassCIDRFile) != ""
+	sniffTCPEnabled := mode == ebpf.RuleModeAllowlist && domains.Len() > 0
+
 	// 2. Load TC eBPF program & maps (unattached), populate CIDR rules first, then source whitelists.
 	if err := ebpf.LoadTC(ebpf.TCConfig{
 		Dev:             cfg.Dev,
 		ProxyMark:       cfg.ProxyMark,
 		RuleMode:        mode,
-		AllowAllSources: cfg.AllSources,
+		AllowAllSources: allowAllSources,
 		UDPEnabled:      cfg.UDPEnabled,
+		BypassEnabled:   bypassEnabled,
+		SniffTCPEnabled: sniffTCPEnabled,
 		Verbose:         cfg.Verbose,
 	}); err != nil {
 		log.Fatalf("vproxyz: load tc: %v", err)
@@ -756,13 +868,40 @@ func main() {
 		}
 	}
 
+	// Optional built-in DNS Fake-IP server for domain-based TCP & UDP/QUIC routing.
+	var fakeIPs *fakeIPPool
+	dialControl := markControl(cfg.BypassMark)
+	if strings.TrimSpace(cfg.DNSListenAddr) != "" {
+		fakeIPs = newFakeIPPool()
+		// Ensure Fake-IP range (198.18.0.0/15) is matched in allowlist mode for both TCP and UDP.
+		if err := ebpf.AddMatchCIDR("198.18.0.0/15"); err != nil {
+			log.Fatalf("vproxyz: add fake-ip cidr: %v", err)
+		}
+		if _, err := startDNSServer(ctx, cfg.DNSListenAddr, cfg.DNSUpstream, dialControl, domains, fakeIPs, cfg.Verbose); err != nil {
+			log.Fatalf("vproxyz: start dns server: %v", err)
+		}
+		log.Printf("vproxyz: dns fake-ip server listening on %s (upstream=%s, domains=%d)",
+			cfg.DNSListenAddr, cfg.DNSUpstream, domains.Len())
+	}
+
 	// 3. Start forwarding workers, then atomically attach TC filter as the final step.
 	upstream := socks.NewSocks5Proxy(cfg.UpstreamSOCKS, "", "")
-	dialControl := markControl(cfg.BypassMark)
+	router := &tcpRouter{
+		upstream:    upstream,
+		dialControl: dialControl,
+		ruleMode:    mode,
+		matchCIDRs:  matchCIDRList,
+		domains:     domains,
+		fakeIPs:     fakeIPs,
+		listenPort:  listenPort,
+		localIPs:    localIPs,
+		verbose:     cfg.Verbose,
+	}
 
 	var nat *udpNAT
 	if cfg.UDPEnabled && udpConn != nil {
 		nat = newUDPNAT(upstream, dialControl, cfg.BypassMark, listenPort, localIPs, cfg.Verbose)
+		nat.fakeIPs = fakeIPs
 		defer nat.closeAll()
 		go func() {
 			<-ctx.Done()
@@ -776,8 +915,8 @@ func main() {
 		log.Fatalf("vproxyz: attach tc on %s: %v", cfg.Dev, err)
 	}
 
-	log.Printf("vproxyz started: dev=%s listen=%s upstream=%s mark=0x%x rule_mode=%s all_sources=%v udp=%v",
-		cfg.Dev, cfg.ListenAddr, cfg.UpstreamSOCKS, cfg.ProxyMark, cfg.RuleMode, cfg.AllSources, cfg.UDPEnabled)
+	log.Printf("vproxyz started: dev=%s listen=%s upstream=%s mark=0x%x rule_mode=%s all_sources=%v udp=%v bypass=%v domains=%d dns=%q",
+		cfg.Dev, cfg.ListenAddr, cfg.UpstreamSOCKS, cfg.ProxyMark, cfg.RuleMode, allowAllSources, cfg.UDPEnabled, bypassEnabled, domains.Len(), cfg.DNSListenAddr)
 
 	go func() {
 		<-ctx.Done()
@@ -807,7 +946,7 @@ func main() {
 		tcpWG.Add(1)
 		go func(c net.Conn) {
 			defer tcpWG.Done()
-			handleTCP(ctx, c, upstream, dialControl, listenPort, localIPs, cfg.Verbose)
+			router.handle(ctx, c)
 		}(conn)
 	}
 }

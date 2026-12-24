@@ -137,6 +137,76 @@ func TestIsKernelSupported_NoPanic(t *testing.T) {
 	_ = IsKernelSupported()
 }
 
+// ── TC CIDR & guard checks ───────────────────────────────────────────────────
+
+func TestParseIPv4CIDRKey(t *testing.T) {
+	key, err := parseIPv4CIDRKey("192.168.1.99/24")
+	if err != nil {
+		t.Fatalf("parseIPv4CIDRKey failed: %v", err)
+	}
+	if key.Prefixlen != 24 {
+		t.Errorf("Prefixlen = %d, want 24", key.Prefixlen)
+	}
+	wantAddr := [4]byte{192, 168, 1, 0}
+	if key.Addr != wantAddr {
+		t.Errorf("Addr = %v, want %v", key.Addr, wantAddr)
+	}
+	if _, err := parseIPv4CIDRKey("2001:db8::/32"); err == nil {
+		t.Errorf("expected error for IPv6 CIDR, got nil")
+	}
+}
+
+func TestParseIPv6CIDRKey(t *testing.T) {
+	key, err := parseIPv6CIDRKey("2001:db8:abcd::1234/48")
+	if err != nil {
+		t.Fatalf("parseIPv6CIDRKey failed: %v", err)
+	}
+	if key.Prefixlen != 48 {
+		t.Errorf("Prefixlen = %d, want 48", key.Prefixlen)
+	}
+	wantIP := net.ParseIP("2001:db8:abcd::").To16()
+	var wantAddr [16]byte
+	copy(wantAddr[:], wantIP)
+	if key.Addr != wantAddr {
+		t.Errorf("Addr = %x, want %x", key.Addr, wantAddr)
+	}
+	if _, err := parseIPv6CIDRKey("10.0.0.0/8"); err == nil {
+		t.Errorf("expected error for IPv4 CIDR in parseIPv6CIDRKey, got nil")
+	}
+}
+
+func TestLoadTC_InvalidRuleMode(t *testing.T) {
+	err := LoadTC(TCConfig{Dev: "lo", ProxyMark: 1, RuleMode: 99})
+	if err == nil {
+		t.Fatalf("expected error for invalid rule_mode 99, got nil")
+	}
+}
+
+func TestTCMapsNotInitializedErrors(t *testing.T) {
+	CloseTC()
+	if err := AddMacToWhitelist("aa:bb:cc:dd:ee:ff"); err == nil {
+		t.Errorf("expected error when MacWhitelist is nil")
+	}
+	if err := AddIPToWhitelist("192.168.1.10"); err == nil {
+		t.Errorf("expected error when IpWhitelist is nil")
+	}
+	if err := AddIPToWhitelist("2001:db8::10"); err == nil {
+		t.Errorf("expected error when Ip6Whitelist is nil")
+	}
+	if err := AddBypassCIDR("10.0.0.0/8"); err == nil {
+		t.Errorf("expected error when DstBypassCidr is nil")
+	}
+	if err := AddBypassCIDR("2001:db8::/32"); err == nil {
+		t.Errorf("expected error when DstBypassCidr6 is nil")
+	}
+	if err := AddMatchCIDR("8.8.8.8/32"); err == nil {
+		t.Errorf("expected error when DstMatchCidr is nil")
+	}
+	if err := AddMatchCIDR("2606:4700::/32"); err == nil {
+		t.Errorf("expected error when DstMatchCidr6 is nil")
+	}
+}
+
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 // htons converts a uint16 from host to network byte order.

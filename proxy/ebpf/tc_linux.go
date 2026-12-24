@@ -23,6 +23,7 @@ const (
 	RuleModeAll       uint8 = 0
 	RuleModeBypass    uint8 = 1
 	RuleModeAllowlist uint8 = 2
+	RuleModeDirect    uint8 = 3
 )
 
 // TCConfig configures the TC ingress BPF classifier.
@@ -32,6 +33,8 @@ type TCConfig struct {
 	RuleMode        uint8
 	AllowAllSources bool
 	UDPEnabled      bool
+	BypassEnabled   bool
+	SniffTCPEnabled bool
 	Verbose         bool
 }
 
@@ -68,7 +71,7 @@ func SetupTCWithConfig(dev string, proxyMark int, ruleMode uint8, verbose bool) 
 // the filter to any interface yet. Callers can populate maps (CIDRs, whitelists)
 // first, then invoke AttachTC(dev) to activate traffic marking atomically.
 func LoadTC(cfg TCConfig) error {
-	if cfg.RuleMode > RuleModeAllowlist {
+	if cfg.RuleMode > RuleModeDirect {
 		return fmt.Errorf("invalid tc rule_mode: %d", cfg.RuleMode)
 	}
 
@@ -82,24 +85,20 @@ func LoadTC(cfg TCConfig) error {
 		return fmt.Errorf("loading tc spec: %w", err)
 	}
 
-	verboseVal := uint8(0)
-	if cfg.Verbose {
-		verboseVal = 1
-	}
-	udpVal := uint8(0)
-	if cfg.UDPEnabled {
-		udpVal = 1
-	}
-	allowAllVal := uint8(0)
-	if cfg.AllowAllSources {
-		allowAllVal = 1
+	boolToU8 := func(b bool) uint8 {
+		if b {
+			return 1
+		}
+		return 0
 	}
 	if err := spec.RewriteConstants(map[string]interface{}{
 		"proxy_mark":        uint32(cfg.ProxyMark),
 		"rule_mode":         cfg.RuleMode,
-		"allow_all_sources": allowAllVal,
-		"udp_enabled":       udpVal,
-		"verbose_mode":      verboseVal,
+		"allow_all_sources": boolToU8(cfg.AllowAllSources),
+		"udp_enabled":       boolToU8(cfg.UDPEnabled),
+		"bypass_enabled":    boolToU8(cfg.BypassEnabled),
+		"sniff_tcp_enabled": boolToU8(cfg.SniffTCPEnabled),
+		"verbose_mode":      boolToU8(cfg.Verbose),
 	}); err != nil {
 		return fmt.Errorf("rewriting constants: %w", err)
 	}
