@@ -372,12 +372,18 @@ func TestHandleTCP_SelfLoopGuard(t *testing.T) {
 	defer proxyLn.Close()
 	listenPort := proxyLn.Addr().(*net.TCPAddr).Port
 
+	router := &tcpRouter{
+		upstream:   socks.NewSocks5Proxy(upstreamLn.Addr().String(), "", ""),
+		ruleMode:   ebpf.RuleModeAll,
+		listenPort: listenPort,
+		localIPs:   map[string]struct{}{"127.0.0.1": {}},
+	}
 	go func() {
 		c, err := proxyLn.Accept()
 		if err != nil {
 			return
 		}
-		handleTCP(context.Background(), c, socks.NewSocks5Proxy(upstreamLn.Addr().String(), "", ""), nil, listenPort, map[string]struct{}{"127.0.0.1": {}}, false)
+		router.handle(context.Background(), c)
 	}()
 
 	c, err := net.Dial("tcp", proxyLn.Addr().String())

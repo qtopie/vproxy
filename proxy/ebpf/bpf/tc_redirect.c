@@ -241,16 +241,22 @@ int tc_ingress(struct __sk_buff *skb) {
             return TC_ACT_OK;
         }
 
+        // 6a. Fake-IP 段 (198.18.0.0/15) 始终优先打标，防止外部 bypass_cidr_file 误含 RFC 2544 导致域名分流失效
+        if ((daddr_host & 0xFFFE0000) == 0xC6120000) {
+            skb->mark = proxy_mark;
+            return TC_ACT_OK;
+        }
+
         struct lpm_ipv4_key dst_key = { .prefixlen = 32 };
         __builtin_memcpy(dst_key.addr, &iph->daddr, 4);
 
-        // 6a. 若启用了 bypass_cidr（如中国 IP 列表），命中则直接放行
+        // 6b. 若启用了 bypass_cidr（如中国 IP 列表），命中则直接放行
         if ((rule_mode == 1 || bypass_enabled) &&
             bpf_map_lookup_elem(&dst_bypass_cidr, &dst_key)) {
             return TC_ACT_OK;
         }
 
-        // 6b. allowlist 模式：命中 dst_match_cidr 直接打标；
+        // 6c. allowlist 模式：命中 dst_match_cidr 直接打标；
         //     若开启了域名嗅探，TCP 也交由用户态 SNI/Host 分流，UDP 仅代理已匹配目的。
         if (rule_mode == 2) {
             if (bpf_map_lookup_elem(&dst_match_cidr, &dst_key)) {

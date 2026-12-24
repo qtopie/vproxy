@@ -23,6 +23,7 @@ import (
 
 	"github.com/qtopie/vproxy/internal/dns"
 	"github.com/qtopie/vproxy/proxy/ebpf"
+	"github.com/qtopie/vproxy/proxy/sniff"
 	"github.com/qtopie/vproxy/socks"
 	"golang.org/x/sys/unix"
 )
@@ -96,6 +97,14 @@ func (c *Config) validate() error {
 	if _, err := parseRuleMode(c.RuleMode); err != nil {
 		return err
 	}
+	if strings.TrimSpace(c.DNSListenAddr) != "" {
+		if strings.TrimSpace(c.DNSUpstream) == "" {
+			return fmt.Errorf("dns_upstream must not be empty when dns_listen_addr is set")
+		}
+		if _, _, err := net.SplitHostPort(c.DNSUpstream); err != nil {
+			return fmt.Errorf("invalid dns_upstream %q: %w", c.DNSUpstream, err)
+		}
+	}
 	return nil
 }
 
@@ -114,19 +123,21 @@ func parseRuleMode(mode string) (uint8, error) {
 	}
 }
 
-func loadCIDRFile(path string, addFn func(string) error) (int, error) {
-	if path == "" {
-		return 0, nil
+// forEachRuleLine iterates non-empty, comment-stripped lines of a rule file.
+func forEachRuleLine(path string, fn func(lineNo int, line string) error) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer f.Close()
 
-	count := 0
+	lineNo := 0
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
+		lineNo++
 		line := sc.Text()
 		if idx := strings.IndexByte(line, '#'); idx >= 0 {
 			line = line[:idx]
@@ -135,16 +146,90 @@ func loadCIDRFile(path string, addFn func(string) error) (int, error) {
 		if line == "" {
 			continue
 		}
+		if err := fn(lineNo, line); err != nil {
+			return err
+		}
+	}
+	return sc.Err()
+}
+
+func loadCIDRFile(path string, addFn func(string) error) (int, error) {
+	count := 0
+	err := forEachRuleLine(path, func(_ int, line string) error {
 		if err := addFn(line); err != nil {
 			if errors.Is(err, unix.E2BIG) || errors.Is(err, syscall.E2BIG) {
-				return count, fmt.Errorf("cidr map full at entry %d (%q) in %s: %w", count+1, line, path, err)
+				return fmt.Errorf("cidr map full at entry %d (%q) in %s: %w", count+1, line, path, err)
 			}
 			log.Printf("vproxyz: skip cidr %q in %s: %v", line, path, err)
-			continue
+			return nil
 		}
 		count++
+		return nil
+	})
+	return count, err
+}
+
+func parseCIDRListFile(path string) ([]*net.IPNet, error) {
+	var nets []*net.IPNet
+	err := forEachRuleLine(path, func(lineNo int, line string) error {
+		_, ipNet, err := net.ParseCIDR(line)
+		if err != nil {
+			return fmt.Errorf("%s:%d: invalid CIDR %q: %w", path, lineNo, line, err)
+		}
+		nets = append(nets, ipNet)
+		return nil
+	})
+	return nets, err
+}
+
+func loadDomainFile(path string) (*sniff.DomainMatcher, error) {
+	m := sniff.NewDomainMatcher()
+	err := forEachRuleLine(path, func(_ int, line string) error {
+		m.Add(line)
+		return nil
+	})
+	return m, err
+}
+
+func validateConfigDeep(cfg *Config) (bypassCount, matchCount int, err error) {
+	if err := cfg.validate(); err != nil {
+		return 0, 0, err
 	}
-	return count, sc.Err()
+	for _, mac := range cfg.MacWhitelist {
+		parsed, err := net.ParseMAC(mac)
+		if err != nil || len(parsed) != 6 {
+			return 0, 0, fmt.Errorf("invalid mac_whitelist entry %q", mac)
+		}
+	}
+	for _, ipStr := range cfg.IPWhitelist {
+		if net.ParseIP(ipStr) == nil {
+			return 0, 0, fmt.Errorf("invalid ip_whitelist entry %q", ipStr)
+		}
+	}
+	bypassNets, err := parseCIDRListFile(cfg.BypassCIDRFile)
+	if err != nil {
+		return 0, 0, fmt.Errorf("bypass_cidr_file: %w", err)
+	}
+	matchNets, err := parseCIDRListFile(cfg.MatchCIDRFile)
+	if err != nil {
+		return 0, 0, fmt.Errorf("match_cidr_file: %w", err)
+	}
+	if _, err := loadDomainFile(cfg.MatchDomainsFile); err != nil {
+		return 0, 0, fmt.Errorf("match_domains_file: %w", err)
+	}
+	return len(bypassNets), len(matchNets), nil
+}
+
+func matchAnyCIDR(nets []*net.IPNet, ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func markControl(bypassMark int) func(network, address string, c syscall.RawConn) error {
@@ -173,7 +258,6 @@ func listenTransparentTCP(ctx context.Context, addr string) (net.Listener, error
 						sockErr = err
 						return
 					}
-					// Best-effort IPv4 transparent on dual-stack [::] socket.
 					_ = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1)
 					return
 				}
@@ -186,7 +270,6 @@ func listenTransparentTCP(ctx context.Context, addr string) (net.Listener, error
 	}
 	ln, err := lc.Listen(ctx, "tcp", addr)
 	if err != nil {
-		// Fallback to IPv4-only if IPv6 is disabled in the kernel.
 		return lc.Listen(ctx, "tcp4", addr)
 	}
 	return ln, nil
@@ -210,7 +293,6 @@ func listenTransparentUDP(addr string) (*net.UDPConn, error) {
 						sockErr = err
 						return
 					}
-					// Best-effort IPv4 transparent + origdst on dual-stack [::] socket.
 					_ = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1)
 					_ = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_RECVORIGDSTADDR, 1)
 					return
@@ -267,9 +349,6 @@ func normalizeHostPort(addr string) string {
 
 // parseOrigDst extracts the original IPv4 or IPv6 destination address from
 // IP_RECVORIGDSTADDR / IPV6_RECVORIGDSTADDR control messages without unsafe pointer casts.
-//
-// Linux struct sockaddr_in:  family[0:2], port[2:4] BE, addr[4:8]
-// Linux struct sockaddr_in6: family[0:2], port[2:4] BE, flowinfo[4:8], addr[8:24], scope_id[24:28]
 func parseOrigDst(oob []byte) (*net.UDPAddr, error) {
 	msgs, err := syscall.ParseSocketControlMessage(oob)
 	if err != nil {
@@ -370,7 +449,7 @@ type tcpRouter struct {
 	dialControl func(network, address string, c syscall.RawConn) error
 	ruleMode    uint8
 	matchCIDRs  []*net.IPNet
-	domains     *domainMatcher
+	domains     *sniff.DomainMatcher
 	fakeIPs     *dns.FakeIPPool
 	listenPort  int
 	localIPs    map[string]struct{}
@@ -410,7 +489,7 @@ func (r *tcpRouter) handle(ctx context.Context, client net.Conn) {
 			useProxy = true
 		} else {
 			var sniffed string
-			conn, sniffed = sniffDomain(client, 1500*time.Millisecond)
+			conn, sniffed = sniff.SniffConn(client, 1500*time.Millisecond)
 			if sniffed != "" && r.domains.Match(sniffed) {
 				dialTarget = net.JoinHostPort(sniffed, port)
 				useProxy = true
@@ -447,18 +526,6 @@ func (r *tcpRouter) handle(ctx context.Context, client net.Conn) {
 	relayBiDir(conn, target)
 }
 
-func handleTCP(ctx context.Context, client net.Conn, upstream *socks.Socks5Proxy, dialControl func(network, address string, c syscall.RawConn) error, listenPort int, localIPs map[string]struct{}, verbose bool) {
-	r := &tcpRouter{
-		upstream:    upstream,
-		dialControl: dialControl,
-		ruleMode:    ebpf.RuleModeAll,
-		listenPort:  listenPort,
-		localIPs:    localIPs,
-		verbose:     verbose,
-	}
-	r.handle(ctx, client)
-}
-
 type udpReplyFunc func(src *net.UDPAddr, clientAddr *net.UDPAddr, payload []byte) error
 
 type udpSession struct {
@@ -466,7 +533,14 @@ type udpSession struct {
 	clientAddr *net.UDPAddr
 }
 
-// udpNAT maintains per-client SOCKS5 UDP ASSOCIATE sessions with a session cap and idle timeout.
+type pendingUDPSession struct {
+	done chan struct{}
+	sess *udpSession
+	err  error
+}
+
+// udpNAT maintains per-client SOCKS5 UDP ASSOCIATE sessions with a session cap,
+// singleflight dial deduplication, and idle timeout.
 type udpNAT struct {
 	upstream    *socks.Socks5Proxy
 	dialControl func(network, address string, c syscall.RawConn) error
@@ -480,6 +554,7 @@ type udpNAT struct {
 
 	mu       sync.Mutex
 	sessions map[string]*udpSession
+	pending  map[string]*pendingUDPSession
 }
 
 func newUDPNAT(upstream *socks.Socks5Proxy, dialControl func(network, address string, c syscall.RawConn) error, bypassMark, listenPort int, localIPs map[string]struct{}, verbose bool) *udpNAT {
@@ -487,7 +562,13 @@ func newUDPNAT(upstream *socks.Socks5Proxy, dialControl func(network, address st
 		upstream:    upstream,
 		dialControl: dialControl,
 		replyFn: func(src, clientAddr *net.UDPAddr, payload []byte) error {
-			return sendTransparentUDPReply(src, clientAddr, payload, bypassMark)
+			replyBack, err := dialTransparentUDP(src, bypassMark)
+			if err != nil {
+				return err
+			}
+			defer replyBack.Close()
+			_, err = replyBack.WriteToUDP(payload, clientAddr)
+			return err
 		},
 		idleTTL:     defaultUDPSessionIdleTTL,
 		maxSessions: defaultMaxUDPSessions,
@@ -495,6 +576,7 @@ func newUDPNAT(upstream *socks.Socks5Proxy, dialControl func(network, address st
 		localIPs:    localIPs,
 		verbose:     verbose,
 		sessions:    make(map[string]*udpSession),
+		pending:     make(map[string]*pendingUDPSession),
 	}
 }
 
@@ -524,34 +606,40 @@ func (n *udpNAT) getOrCreate(ctx context.Context, clientAddr *net.UDPAddr) (*udp
 		n.mu.Unlock()
 		return s, nil
 	}
-	if len(n.sessions) >= n.maxSessions {
+	if p, ok := n.pending[key]; ok {
+		n.mu.Unlock()
+		select {
+		case <-p.done:
+			return p.sess, p.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if len(n.sessions)+len(n.pending) >= n.maxSessions {
 		n.mu.Unlock()
 		return nil, fmt.Errorf("udp session limit reached (%d)", n.maxSessions)
 	}
+	p := &pendingUDPSession{done: make(chan struct{})}
+	n.pending[key] = p
 	n.mu.Unlock()
 
 	assoc, err := n.upstream.DialUDPAssociate(ctx, defaultDialTimeout, n.dialControl)
+
+	n.mu.Lock()
+	delete(n.pending, key)
 	if err != nil {
+		p.err = err
+		close(p.done)
+		n.mu.Unlock()
 		return nil, err
 	}
-
 	s := &udpSession{
 		assoc:      assoc,
 		clientAddr: clientAddr,
 	}
-
-	n.mu.Lock()
-	if existing, ok := n.sessions[key]; ok {
-		n.mu.Unlock()
-		_ = assoc.Close()
-		return existing, nil
-	}
-	if len(n.sessions) >= n.maxSessions {
-		n.mu.Unlock()
-		_ = assoc.Close()
-		return nil, fmt.Errorf("udp session limit reached (%d)", n.maxSessions)
-	}
 	n.sessions[key] = s
+	p.sess = s
+	close(p.done)
 	n.mu.Unlock()
 
 	go n.readLoop(ctx, key, s)
@@ -624,6 +712,9 @@ func (n *udpNAT) handlePacket(ctx context.Context, clientAddr, origDst *net.UDPA
 func runUDP(ctx context.Context, conn *net.UDPConn, nat *udpNAT) {
 	buf := make([]byte, 64*1024)
 	oob := make([]byte, 1024)
+	// Bounded concurrency pool so slow upstream UDP ASSOCIATE handshakes never block
+	// the main receive loop or spawn unbounded goroutines under UDP bursts.
+	sem := make(chan struct{}, defaultMaxUDPSessions)
 
 	for {
 		select {
@@ -646,18 +737,20 @@ func runUDP(ctx context.Context, conn *net.UDPConn, nat *udpNAT) {
 		}
 		payload := make([]byte, n)
 		copy(payload, buf[:n])
-		nat.handlePacket(ctx, normalizeUDPAddr(clientAddr), origDst, payload)
-	}
-}
+		normClient := normalizeUDPAddr(clientAddr)
 
-func sendTransparentUDPReply(src, clientAddr *net.UDPAddr, payload []byte, bypassMark int) error {
-	replyBack, err := dialTransparentUDP(src, bypassMark)
-	if err != nil {
-		return err
+		select {
+		case sem <- struct{}{}:
+			go func() {
+				defer func() { <-sem }()
+				nat.handlePacket(ctx, normClient, origDst, payload)
+			}()
+		default:
+			if nat.verbose {
+				log.Printf("vproxyz: drop udp packet from %s (worker queue full)", normClient)
+			}
+		}
 	}
-	defer replyBack.Close()
-	_, err = replyBack.WriteToUDP(payload, clientAddr)
-	return err
 }
 
 func dialTransparentUDP(src *net.UDPAddr, bypassMark int) (*net.UDPConn, error) {
@@ -700,75 +793,6 @@ func dialTransparentUDP(src *net.UDPAddr, bypassMark int) (*net.UDPConn, error) 
 		return nil, err
 	}
 	return pc.(*net.UDPConn), nil
-}
-
-func validateCIDRFile(path string) (int, error) {
-	if strings.TrimSpace(path) == "" {
-		return 0, nil
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-
-	count := 0
-	lineNo := 0
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		lineNo++
-		line := sc.Text()
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
-			line = line[:idx]
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if _, _, err := net.ParseCIDR(line); err != nil {
-			return count, fmt.Errorf("%s:%d: invalid CIDR %q: %w", path, lineNo, line, err)
-		}
-		count++
-	}
-	if err := sc.Err(); err != nil {
-		return count, err
-	}
-	return count, nil
-}
-
-func validateConfigDeep(cfg *Config) (bypassCount, matchCount int, err error) {
-	if err := cfg.validate(); err != nil {
-		return 0, 0, err
-	}
-	for _, mac := range cfg.MacWhitelist {
-		parsed, err := net.ParseMAC(mac)
-		if err != nil || len(parsed) != 6 {
-			return 0, 0, fmt.Errorf("invalid mac_whitelist entry %q", mac)
-		}
-	}
-	for _, ipStr := range cfg.IPWhitelist {
-		if net.ParseIP(ipStr) == nil {
-			return 0, 0, fmt.Errorf("invalid ip_whitelist entry %q", ipStr)
-		}
-	}
-	if bypassCount, err = validateCIDRFile(cfg.BypassCIDRFile); err != nil {
-		return 0, 0, fmt.Errorf("bypass_cidr_file: %w", err)
-	}
-	if matchCount, err = validateCIDRFile(cfg.MatchCIDRFile); err != nil {
-		return 0, 0, fmt.Errorf("match_cidr_file: %w", err)
-	}
-	if _, err := loadDomainFile(cfg.MatchDomainsFile); err != nil {
-		return 0, 0, fmt.Errorf("match_domains_file: %w", err)
-	}
-	if strings.TrimSpace(cfg.DNSListenAddr) != "" {
-		if strings.TrimSpace(cfg.DNSUpstream) == "" {
-			return 0, 0, fmt.Errorf("dns_upstream must not be empty when dns_listen_addr is set")
-		}
-		if _, _, err := net.SplitHostPort(cfg.DNSUpstream); err != nil {
-			return 0, 0, fmt.Errorf("invalid dns_upstream %q: %w", cfg.DNSUpstream, err)
-		}
-	}
-	return bypassCount, matchCount, nil
 }
 
 func main() {
@@ -877,11 +901,14 @@ func main() {
 		if err != nil {
 			log.Fatalf("vproxyz: init fake-ip pool: %v", err)
 		}
-		// Ensure Fake-IP range (198.18.0.0/15) is matched in allowlist mode for both TCP and UDP.
-		if err := ebpf.AddMatchCIDR("198.18.0.0/15"); err != nil {
-			log.Fatalf("vproxyz: add fake-ip cidr: %v", err)
-		}
-		if _, err := startDNSServer(ctx, cfg.DNSListenAddr, cfg.DNSUpstream, dialControl, domains, fakeIPs, cfg.Verbose); err != nil {
+		if _, err := dns.StartServer(ctx, dns.ServerConfig{
+			ListenAddr:  cfg.DNSListenAddr,
+			Upstream:    cfg.DNSUpstream,
+			DialControl: dialControl,
+			MatchDomain: domains.Match,
+			Pool:        fakeIPs,
+			Verbose:     cfg.Verbose,
+		}); err != nil {
 			log.Fatalf("vproxyz: start dns server: %v", err)
 		}
 		log.Printf("vproxyz: dns fake-ip server listening on %s (upstream=%s, domains=%d)",

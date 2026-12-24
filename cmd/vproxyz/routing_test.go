@@ -59,7 +59,7 @@ func TestConfig_ShouldAllowAllSources(t *testing.T) {
 }
 
 func TestDomainMatcher(t *testing.T) {
-	m := newDomainMatcher()
+	m := sniff.NewDomainMatcher()
 	m.Add("facebook.com")
 	m.Add("*.claude.ai")
 	m.Add("openai.com.")
@@ -234,7 +234,7 @@ func TestTCPRouter_SNIAllowlistUsesRecoveredDomain(t *testing.T) {
 		_, _ = c.Write(buf[:n])
 	}()
 
-	domains := newDomainMatcher()
+	domains := sniff.NewDomainMatcher()
 	domains.Add("claude.ai")
 	router := &tcpRouter{
 		upstream:   socks.NewSocks5Proxy(socksLn.Addr().String(), "", ""),
