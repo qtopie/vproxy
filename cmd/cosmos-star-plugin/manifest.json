@@ -1,0 +1,15 @@
+{
+  "schema_version": "v1",
+  "sdk_version": ">=0.1.0 <0.2.0",
+  "name": "VProxy Network Proxy",
+  "version": "1.2.6",
+  "src": "vproxy-plugin",
+  "provides": [
+    {
+      "id": "rw.qtopie.cosmos.vproxy",
+      "capabilities": [
+        "lifecycle"
+      ]
+    }
+  ]
+}
