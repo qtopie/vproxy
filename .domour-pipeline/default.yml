@@ -1,0 +1,122 @@
+version: '3'
+
+vars:
+  LDFLAGS: '-s -w'
+  EXE: '{{if eq OS "windows"}}.exe{{else}}{{end}}'
+  BINARY_NAME: 'vproxy{{.EXE}}'
+
+tasks:
+  default:
+    desc: Build the vproxy binary
+    cmds:
+      - task: build
+
+  build-frontend:
+    desc: Build the Fluent UI web console into frontend/dist (embedded into the binary)
+    dir: frontend
+    sources:
+      - src/**/*
+      - index.html
+      - package.json
+      - package-lock.json
+      - vite.config.ts
+      - tsconfig.json
+    generates:
+      - dist/index.html
+    cmds:
+      - npm ci --no-audit --no-fund
+      - npm run build
+
+  build:
+    desc: Build the vproxy binary with embedded web console (bin/vproxy or bin/vproxy.exe on Windows)
+    deps: [build-frontend]
+    cmds:
+      - go build -trimpath -ldflags "{{.LDFLAGS}}" -o bin/{{.BINARY_NAME}} ./cmd/vproxy
+
+  build-windows:
+    desc: Build the Windows amd64 binary (bin/vproxy.exe)
+    deps: [build-frontend]
+    cmds:
+      - '{{if eq OS "windows"}}go build -trimpath -ldflags "{{.LDFLAGS}}" -o bin/vproxy.exe ./cmd/vproxy{{else}}GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "{{.LDFLAGS}}" -o bin/vproxy.exe ./cmd/vproxy{{end}}'
+
+  build-gui:
+    desc: Build the Wails v3 desktop GUI binary (bin/vproxy-gui)
+    deps: [build-frontend]
+    dir: cmd/vproxy-gui
+    cmds:
+      - go build -trimpath -ldflags "{{.LDFLAGS}}" -o ../../bin/vproxy-gui{{.EXE}} .
+
+  run-gui:
+    desc: Run the Wails v3 desktop GUI locally (supports extra args after --, e.g. task run-gui -- --api http://127.0.0.1:38899)
+    deps: [build-frontend]
+    dir: cmd/vproxy-gui
+    cmds:
+      - go run . {{.CLI_ARGS}}
+
+  dev-gui:
+    desc: Run Wails v3 GUI in hot-reload dev mode with in-app MCP enabled (WAILS_MCP=1, port 38199)
+    dir: cmd/vproxy-gui
+    env:
+      WAILS_MCP: "1"
+      WAILS_MCP_PORT: '{{.WAILS_MCP_PORT | default "38199"}}'
+    cmds:
+      - wails3 dev -config ./build/config.yml {{.CLI_ARGS}}
+
+  clean:
+    desc: Clean up build artifacts
+    cmds:
+      - rm -rf bin/{{.BINARY_NAME}} bin/vproxy bin/vproxy.exe bin/vproxy-gui bin/vproxy-gui.exe bin/test_*
+      - find frontend/dist -mindepth 1 ! -name .gitkeep -delete 2>/dev/null || true
+
+  build-tests:
+    desc: Build all test binaries
+    cmds:
+      - go build -o bin/test_direct ./cmd/test/direct
+      - go build -o bin/test_upstream ./cmd/test/upstream
+      - go build -o bin/test_ebpf ./cmd/test/ebpf
+      - go build -o bin/test_tproxy ./cmd/test/tproxy
+      - go build -o bin/test_google ./cmd/test/google
+
+  test-network:
+    desc: Run network connectivity tests
+    deps: [build-tests]
+    cmds:
+      - echo "=========================================="
+      - echo "Running Direct Network Test..."
+      - ./bin/test_direct || true
+      - echo "=========================================="
+      - echo "Running Upstream Proxy Test..."
+      - ./bin/test_upstream || true
+      - echo "=========================================="
+
+  generate:
+    desc: Run go generate to build eBPF assets
+    cmds:
+      - go generate ./...
+
+  release:
+    desc: Build and package release binaries for all platforms
+    deps: [build-frontend]
+    cmds:
+      - rm -rf dist && mkdir -p dist
+      # Linux amd64
+      - GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "{{.LDFLAGS}}" -o dist/vproxy ./cmd/vproxy
+      - tar -czf dist/vproxy_linux_amd64.tar.gz -C dist vproxy
+      # Linux arm64
+      - GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "{{.LDFLAGS}}" -o dist/vproxy ./cmd/vproxy
+      - tar -czf dist/vproxy_linux_arm64.tar.gz -C dist vproxy
+      # Darwin amd64
+      - GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "{{.LDFLAGS}}" -o dist/vproxy ./cmd/vproxy
+      - tar -czf dist/vproxy_darwin_amd64.tar.gz -C dist vproxy
+      # Darwin arm64
+      - GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "{{.LDFLAGS}}" -o dist/vproxy ./cmd/vproxy
+      - tar -czf dist/vproxy_darwin_arm64.tar.gz -C dist vproxy
+      # Windows amd64
+      - GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "{{.LDFLAGS}}" -o dist/vproxy.exe ./cmd/vproxy
+      - zip -j dist/vproxy_windows_amd64.zip dist/vproxy.exe
+      # Windows arm64
+      - GOOS=windows GOARCH=arm64 go build -trimpath -ldflags "{{.LDFLAGS}}" -o dist/vproxy.exe ./cmd/vproxy
+      - zip -j dist/vproxy_windows_arm64.zip dist/vproxy.exe
+      # Cleanup individual binaries and generate checksums
+      - rm -f dist/vproxy dist/vproxy.exe
+      - cd dist && sha256sum * > checksums.txt
